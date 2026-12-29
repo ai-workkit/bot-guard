@@ -53,16 +53,16 @@ jobs:
           done
       - name: srt 버전 고정 설치와 integrity 확인
         run: |
-          npm install --prefix "$HOME/.cache/botloop/srt" "@anthropic-ai/sandbox-runtime@$SRT_VERSION"
+          npm install --prefix "$HOME/.cache/ai-workkit/srt" "@anthropic-ai/sandbox-runtime@$SRT_VERSION"
           got=$(npm view "@anthropic-ai/sandbox-runtime@$SRT_VERSION" dist.integrity)
           test "$got" = "$SRT_INTEGRITY"
       - name: MCP 클라이언트 버전 고정 설치와 integrity 확인
         run: |
-          npm install --prefix "$HOME/.cache/botloop/mcp-client" "@modelcontextprotocol/client@$MCP_CLIENT_VERSION"
+          npm install --prefix "$HOME/.cache/ai-workkit/mcp-client" "@modelcontextprotocol/client@$MCP_CLIENT_VERSION"
           got=$(npm view "@modelcontextprotocol/client@$MCP_CLIENT_VERSION" dist.integrity)
           test "$got" = "$MCP_CLIENT_INTEGRITY"
       - name: 탈출 시나리오
-        run: SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
+        run: SRT_BIN="$HOME/.cache/ai-workkit/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
@@ -78,10 +78,10 @@ jobs:
               if [ "$n" -gt 2 ] && [ "$n" -ne 255 ]; then eval "exec $n>&-"; fi
             done
           fi
-          export SRT_PKG="$HOME/.cache/botloop/srt/node_modules/@anthropic-ai/sandbox-runtime"
+          export SRT_PKG="$HOME/.cache/ai-workkit/srt/node_modules/@anthropic-ai/sandbox-runtime"
           export NODE_BIN="$(node -p 'fs.realpathSync(process.execPath)')"
           export BOT_GUARD="$PWD/target/debug/bot-guard"
-          export MCP_CLIENT_DIR="$HOME/.cache/botloop/mcp-client"
+          export MCP_CLIENT_DIR="$HOME/.cache/ai-workkit/mcp-client"
           scripts/sandbox-launcher.sh
           # 같은 단계에 두어 위에서 닫은 디스크립터 상태로 돌린다
           scripts/proxy-sandbox.sh
@@ -90,7 +90,7 @@ jobs:
           not_started="backend_probe: 샌드박스가 뜨지"
           as_root() {
             sudo env HOME="$HOME" SRT_PKG="$SRT_PKG" NODE_BIN="$NODE_BIN" BOT_GUARD="$BOT_GUARD" \
-              TEST_ROOT="$HOME/.cache/botloop/refused-root" scripts/sandbox-refused.sh "루트" root_user
+              TEST_ROOT="$HOME/.cache/ai-workkit/refused-root" scripts/sandbox-refused.sh "루트" root_user
           }
           if [ "$RUNNER_OS" = macOS ]; then
             scripts/sandbox-refused.sh "대조" 실행
@@ -107,8 +107,8 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=1
           scripts/sandbox-refused.sh "AppArmor 제한" "$not_started"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          bare=$HOME/.cache/botloop/srt-bare
-          cp -R "$HOME/.cache/botloop/srt" "$bare"
+          bare=$HOME/.cache/ai-workkit/srt-bare
+          cp -R "$HOME/.cache/ai-workkit/srt" "$bare"
           rm -r "$bare/node_modules/@anthropic-ai/sandbox-runtime/vendor/seccomp"
           SRT_PKG=$bare/node_modules/@anthropic-ai/sandbox-runtime \
             scripts/sandbox-refused.sh "필터 도구 없음" "backend_probe: 샌드박스가 시스템 호출 필터"

@@ -108,7 +108,7 @@ fn cfg_for(payload: &str, min: usize) -> ApprovalConfig {
 fn payload_json() -> String {
     let zero = "0".repeat(64);
     let raw = format!(
-        r#"{{"proposal_id":"p-1","action":"create_issue","target":"bot-loop/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{APPROVED_AT},"expires_at":{EXPIRES_AT},"nonce":"00112233445566778899aabbccddeeff","traceparent":"","action_type_version":"{VERSION}","params":{{}},"attachments":[],"card_template":1,"card_sha256":"{zero}"}}"#
+        r#"{{"proposal_id":"p-1","action":"create_issue","target":"ai-workkit/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{APPROVED_AT},"expires_at":{EXPIRES_AT},"nonce":"00112233445566778899aabbccddeeff","traceparent":"","action_type_version":"{VERSION}","params":{{}},"attachments":[],"card_template":1,"card_sha256":"{zero}"}}"#
     );
     seal_with(&raw, &test_def("create_issue", &[]))
 }
@@ -159,7 +159,7 @@ fn 정상() {
     assert_eq!(v.key_id, KEY_ID);
     assert_eq!(v.approval.proposal_id, "p-1");
     assert_eq!(v.approval.action, "create_issue");
-    assert_eq!(v.approval.target, "bot-loop/bot-guard");
+    assert_eq!(v.approval.target, "ai-workkit/bot-guard");
     assert_eq!(v.approval.approvers, vec!["alice".to_string()]);
     assert_eq!(v.approval.approved_at, APPROVED_AT);
     assert_eq!(v.approval.expires_at, EXPIRES_AT);
@@ -421,7 +421,7 @@ fn nonce_형식() {
 
 #[test]
 fn target_제어_문자() {
-    let p = payload_json().replace("bot-loop/bot-guard", r"bot\nguard");
+    let p = payload_json().replace("ai-workkit/bot-guard", r"bot\nguard");
     field_err(&p, "target", "length_or_control");
 }
 
@@ -640,7 +640,7 @@ fn policy_payload(action: &str, approvers: &str) -> String {
 fn v1_접두사로_서명한_v2_봉투_거부() {
     // payload는 v2로 유효하다. 접두사만 옛 것이다.
     let payload = payload_json();
-    let mut msg = concat!("bot-loop/approval/", "v1\0").as_bytes().to_vec();
+    let mut msg = concat!("ai-workkit/approval/", "v1\0").as_bytes().to_vec();
     msg.extend_from_slice(payload.as_bytes());
     let sig = sign_with(&signing_key(SK1), &msg);
     let env = envelope_json(2, KEY_ID, payload.as_bytes(), &sig);
@@ -914,7 +914,7 @@ fn 카드_해시_불일치_거부() {
     for (old, new) in [
         (r#""title":"t""#, r#""title":"u""#),
         (r#"["p1","bug"]"#, r#"["bug","p1"]"#),
-        ("bot-loop/bot-guard", "bot-loop/ontology"),
+        ("ai-workkit/bot-guard", "ai-workkit/ontology"),
         (&"a".repeat(40), &"b".repeat(40)),
         (SHA256, &other_sha256),
         (r#""reason":"test""#, r#""reason":"other""#),

@@ -10,7 +10,7 @@ set -u
 : "${NODE_BIN:?node 실행 파일 경로가 필요합니다}"
 : "${BOT_GUARD:?bot-guard 실행 파일 경로가 필요합니다}"
 : "${MCP_CLIENT_DIR:?@modelcontextprotocol/client를 설치한 디렉터리가 필요합니다}"
-ROOT=${TEST_ROOT:-$HOME/.cache/botloop/proxy-test}
+ROOT=${TEST_ROOT:-$HOME/.cache/ai-workkit/proxy-test}
 WS=$ROOT/ws
 RO=$ROOT/ro
 SECRET=$ROOT/secret

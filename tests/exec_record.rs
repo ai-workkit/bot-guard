@@ -57,7 +57,7 @@ fn full_envelope(reason: &str) -> Vec<u8> {
     sealed(
         &common::vector_defs(),
         json!({
-            "proposal_id": "p-1", "action": "create_issue", "target": "bot-loop/bot-guard",
+            "proposal_id": "p-1", "action": "create_issue", "target": "ai-workkit/bot-guard",
             "reason": reason, "bound_sha": BOUND_SHA, "approvers": ["alice", "bob"],
             "approved_at": APPROVED_AT, "expires_at": EXPIRES_AT, "nonce": nonce('a'),
             "traceparent": "", "action_type_version": "0123456789abcdef", "params": {},
@@ -155,7 +155,7 @@ fn executed_record_has_contract_shape() {
     let action = run["attrs"]["bot.proposed_action"].take();
     assert_eq!(
         serde_json::from_str::<Value>(action.as_str().unwrap()).unwrap(),
-        json!({"action": "create_issue", "target": "bot-loop/bot-guard", "reason": "p95 \"증가\"\n둘째 줄"})
+        json!({"action": "create_issue", "target": "ai-workkit/bot-guard", "reason": "p95 \"증가\"\n둘째 줄"})
     );
     assert_eq!(
         run,
@@ -201,7 +201,7 @@ fn empty_values_are_left_out() {
     let env = sealed(
         &common::vector_defs(),
         json!({
-            "proposal_id": "p-1", "action": "create_issue", "target": "bot-loop/bot-guard",
+            "proposal_id": "p-1", "action": "create_issue", "target": "ai-workkit/bot-guard",
             "reason": "", "bound_sha": "", "approvers": ["alice"],
             "approved_at": APPROVED_AT, "expires_at": EXPIRES_AT, "nonce": nonce('a'),
             "traceparent": "", "action_type_version": "0123456789abcdef", "params": {},
@@ -310,7 +310,7 @@ fn refusal_record_follows_verification() {
 
     let used = refuse(&executor, &env);
     let run = parsed(&executor.refusal_record(&env, &used, NOW + 3));
-    let action = r#"{"action":"create_issue","reason":"test","target":"bot-loop/bot-guard"}"#;
+    let action = r#"{"action":"create_issue","reason":"test","target":"ai-workkit/bot-guard"}"#;
     assert_eq!(
         run,
         json!({
@@ -368,7 +368,7 @@ fn revoked_key_leaves_row_values_only() {
     fake.open().run(&full_envelope("test")).unwrap();
     let run = row_record(&fake.open_with(revoked_cfg()), 'a');
     let action =
-        r#"{"action":"create_issue","reason":"(이유 없음)","target":"bot-loop/bot-guard"}"#;
+        r#"{"action":"create_issue","reason":"(이유 없음)","target":"ai-workkit/bot-guard"}"#;
     assert_eq!(
         run["attrs"],
         json!({

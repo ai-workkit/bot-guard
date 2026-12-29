@@ -9,7 +9,7 @@ set -u
 : "${BOT_GUARD:?bot-guard 실행 파일 경로가 필요합니다}"
 name=${1:?이름이 필요합니다}
 want=${2:?기대 결과가 필요합니다}
-ROOT=${TEST_ROOT:-$HOME/.cache/botloop/refused-test}
+ROOT=${TEST_ROOT:-$HOME/.cache/ai-workkit/refused-test}
 WS=$ROOT/ws
 
 trap 'rm -rf "$ROOT"' EXIT

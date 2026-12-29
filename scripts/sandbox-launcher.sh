@@ -7,7 +7,7 @@ set -u
 : "${SRT_PKG:?srt 패키지 디렉터리가 필요합니다}"
 : "${NODE_BIN:?node 실행 파일 경로가 필요합니다}"
 : "${BOT_GUARD:?bot-guard 실행 파일 경로가 필요합니다}"
-ROOT=${TEST_ROOT:-$HOME/.cache/botloop/launcher-test}
+ROOT=${TEST_ROOT:-$HOME/.cache/ai-workkit/launcher-test}
 WS=$ROOT/ws
 RO=$ROOT/ro
 SECRET=$ROOT/secret
