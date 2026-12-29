@@ -15,7 +15,7 @@ use super::{Approval, Attachment, ParamValue};
 /// 검증기가 아는 카드 템플릿 번호.
 pub const CARD_TEMPLATE: i64 = 1;
 /// 카드 해시 앞에 붙이는 도메인 분리 접두사.
-pub const CARD_DOMAIN: &[u8] = b"bot-loop/approval-card\0";
+pub const CARD_DOMAIN: &[u8] = b"ai-workkit/approval-card\0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamDef {

@@ -1,16 +1,16 @@
 # bot-guard
 
-bot-loop에서 변경 권한 토큰을 쥐는 유일한 저장소다. 구성은 셋이다.
+ai-workkit에서 변경 권한 토큰을 쥐는 유일한 저장소다. 구성은 셋이다.
 
 1. 실행기: `bot-approval`이 서명한 승인만 받아, 허용 목록에 있는 동작을 한 번만 실행하고 결과를 다시 읽어 확인한다
 2. 샌드박스 런처: 에이전트(LLM) 프로세스를 토큰 없이, 정해진 디렉터리와 네트워크 안에서만 실행한다(Linux, macOS)
 3. 읽기 전용 도구 프록시: 에이전트가 읽기 토큰도 직접 갖지 않고 허용된 GET 요청만 프록시를 거쳐 부른다. MCP를 쓰는 에이전트는 stdio 서버 `bot-guard mcp`로 같은 프록시를 부른다
 
-다른 bot-loop 저장소보다 작게 유지하고 리뷰를 더 엄하게 한다.
+다른 ai-workkit 저장소보다 작게 유지하고 리뷰를 더 엄하게 한다.
 
 ## 언어
 
-Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당한다.
+Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해당한다.
 
 - 격리·권한 경계: 변경 토큰을 쥐는 실행기, 샌드박스
 - 적대적 입력 파서: 승인 문서, 정책 파일, 프록시 요청
@@ -85,8 +85,8 @@ Rust. 이 저장소의 코드는 모두 bot-loop의 Rust 판단 기준에 해당
 
 ## 다른 저장소와 연결
 
-- `bot-approval`: 승인 규칙을 적용하고 승인 문서에 서명한다. 서명 발급과 공개 키 배포는 `bot-loop/bot-approval#12`. bot-approval의 IP 차단 핸들러는 이 저장소로 옮긴다(#20)
-- `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 만든다(「실행 결과 공통 기록」). `reconcile` 기대 목록에는 `min_runs: 0`으로 등록한다(`bot-loop/bot-record#34`)
+- `bot-approval`: 승인 규칙을 적용하고 승인 문서에 서명한다. 서명 발급과 공개 키 배포는 `ai-workkit/bot-approval#12`. bot-approval의 IP 차단 핸들러는 이 저장소로 옮긴다(#20)
+- `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 만든다(「실행 결과 공통 기록」). `reconcile` 기대 목록에는 `min_runs: 0`으로 등록한다(`ai-workkit/bot-record#34`)
 - `deploy-check`, `ops-board`, `work-bot`: 실행기의 동작(promote, 이슈 생성, PR 열기, IP 차단)을 쓴다
 - `ui-qa`, `work-bot`: 샌드박스 런처와 도구 프록시를 쓴다
 
@@ -408,7 +408,7 @@ env_vars = ["HTTP_PROXY"]
 {"v":2,"key_id":"bot-approval-2027-01","payload":"<base64url 무패딩>","sig":"<base64url 무패딩 64바이트>"}
 ```
 
-- 서명 대상은 `b"bot-loop/approval/v2\0"` + payload 바이트. 정규화 JSON이 아니라 payload 바이트 그대로에 서명하고, 검증자는 서명을 확인한 뒤에 payload를 해석한다
+- 서명 대상은 `b"ai-workkit/approval/v2\0"` + payload 바이트. 정규화 JSON이 아니라 payload 바이트 그대로에 서명하고, 검증자는 서명을 확인한 뒤에 payload를 해석한다
 - 앞의 도메인 접두사는 다른 용도의 ed25519 서명을 승인으로 재사용하지 못하게 한다
 - 봉투, payload, 첨부 요소는 JSON 객체만 받는다. 필드를 순서대로 담은 배열은 거부한다
 - 모르는 필드, 중복 키, 뒤에 붙은 바이트(JSON 공백 제외)를 거부한다

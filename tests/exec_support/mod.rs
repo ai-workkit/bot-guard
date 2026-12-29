@@ -28,7 +28,7 @@ fn payload(proposal_id: &str, nonce: char, approved_at: i64) -> String {
     let nonce = nonce.to_string().repeat(32);
     let zero = "0".repeat(64);
     let unsealed = format!(
-        r#"{{"proposal_id":"{proposal_id}","action":"create_issue","target":"bot-loop/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{approved_at},"expires_at":{EXPIRES_AT},"nonce":"{nonce}","traceparent":"","action_type_version":"0123456789abcdef","params":{{}},"attachments":[],"card_template":1,"card_sha256":"{zero}"}}"#
+        r#"{{"proposal_id":"{proposal_id}","action":"create_issue","target":"ai-workkit/bot-guard","reason":"test","bound_sha":"","approvers":["alice"],"approved_at":{approved_at},"expires_at":{EXPIRES_AT},"nonce":"{nonce}","traceparent":"","action_type_version":"0123456789abcdef","params":{{}},"attachments":[],"card_template":1,"card_sha256":"{zero}"}}"#
     );
     let approval: Approval = serde_json::from_str(&unsealed).unwrap();
     let defs = common::vector_defs();

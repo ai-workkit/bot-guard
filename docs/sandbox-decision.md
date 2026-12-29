@@ -23,11 +23,11 @@
 | integrity | `sha512-uwaZWMpoaZ8mqIsbCRwtsTMFi1eXcuKSZryjijvej63jb8y934KE3B9VMIAUZkpQOV2YECVjeJWNJccd5yz0Og==` |
 | 게시자 | `GitHub Actions <npm-oidc-no-reply@github.com>`(OIDC 신뢰 게시), 소유 계정은 anthropic.com 주소 |
 | 라이선스 | Apache-2.0 |
-| 설치 | `npm install --prefix "$HOME/.cache/botloop/srt" @anthropic-ai/sandbox-runtime@0.0.84` (전역 설치 안 함) |
+| 설치 | `npm install --prefix "$HOME/.cache/ai-workkit/srt" @anthropic-ai/sandbox-runtime@0.0.84` (전역 설치 안 함) |
 
 ## 탈출 시험
 
-스크립트: `scripts/sandbox-escape.sh`. 가짜 토큰·가짜 환경 변수만 쓰고 `$HOME/.cache/botloop/srt-test/` 아래에서만 파일을 만들며 끝나면 지운다.
+스크립트: `scripts/sandbox-escape.sh`. 가짜 토큰·가짜 환경 변수만 쓰고 `$HOME/.cache/ai-workkit/srt-test/` 아래에서만 파일을 만들며 끝나면 지운다.
 설정: `strictAllowlist: true`, `deniedResolvedAddresses`는 런처와 같은 다섯 대역, 허용 도메인 `example.com:443`·`*.example.com`·`.test` 이름 셋, 읽기 거부 `secret/`, 쓰기 허용 `ws/`, `credentials.envVars`에 `DEMO_TOKEN`(`mode: deny`). 빈 목록 설정은 허용 도메인만 비운다. `.test` 이름의 DNS 답은 srt 프로세스에서만 바꾼다(`loopback`은 `127.0.0.1`, `private`는 `10.0.0.1`, `public`은 `example.com`의 주소).
 
 대조군이 하나라도 다르면 시나리오를 돌리지 않고 실패한다.
@@ -98,8 +98,8 @@ macOS 27.0.1 arm64에서 모두 기대대로 나왔다. Linux는 `sandbox-escape
 ## 재현
 
 ```sh
-npm install --prefix "$HOME/.cache/botloop/srt" @anthropic-ai/sandbox-runtime@0.0.84
-SRT_BIN="$HOME/.cache/botloop/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
+npm install --prefix "$HOME/.cache/ai-workkit/srt" @anthropic-ai/sandbox-runtime@0.0.84
+SRT_BIN="$HOME/.cache/ai-workkit/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
 ```
 
 Linux는 `bubblewrap`, `socat`, `ripgrep`이 필요하다(`apt-get install`). CI는 `.github/workflows/sandbox-escape.yml`.

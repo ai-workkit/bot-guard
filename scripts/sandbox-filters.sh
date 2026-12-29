@@ -9,7 +9,7 @@ set -u
 : "${NODE_BIN:?node 실행 파일 경로가 필요합니다}"
 : "${BOT_GUARD:?bot-guard 실행 파일 경로가 필요합니다}"
 REFUSED=$(cd "$(dirname "$0")" && pwd)/sandbox-refused.sh
-ROOT=${TEST_ROOT:-$HOME/.cache/botloop/filters-test}
+ROOT=${TEST_ROOT:-$HOME/.cache/ai-workkit/filters-test}
 fail=0
 
 trap 'rm -rf "$ROOT"' EXIT

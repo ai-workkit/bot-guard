@@ -17,7 +17,7 @@ emit() {
   if [ "$mode" = --check ]; then diff -u "$2" "$1"; else cp "$1" "$2"; fi
 }
 
-git clone -q --bare --single-branch --branch main https://github.com/bot-loop/ontology "$work/ontology"
+git clone -q --bare --single-branch --branch main https://github.com/ai-workkit/ontology "$work/ontology"
 : > "$work/lines"
 # 마지막 줄에 개행이 없으면 read는 값을 채우고도 실패를 돌려준다.
 while IFS= read -r commit || [ -n "$commit" ]; do
@@ -34,7 +34,7 @@ done < defs/ontology-commits.txt
 jq -se 'if length == 0 then error("정의가 없음") else unique_by([.id, .version]) end' "$work/lines" > "$work/actions.json"
 emit "$work/actions.json" defs/actions.json
 
-git clone -q --bare --single-branch --branch main https://github.com/bot-loop/bot-record "$work/bot-record"
+git clone -q --bare --single-branch --branch main https://github.com/ai-workkit/bot-record "$work/bot-record"
 commit=$(cat testdata/bot-record/commit.txt)
 on_main bot-record "$commit"
 git -C "$work/bot-record" show "$commit:schema/bot-record.yaml" > "$work/schema.yaml"

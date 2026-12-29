@@ -26,7 +26,7 @@ use json::ObjectOnly;
 pub use params::{MAX_SAFE_INT, ParamValue};
 
 /// 서명 대상 앞에 붙이는 도메인 분리 접두사. 다른 용도의 서명을 승인으로 재사용하지 못하게 한다.
-pub const DOMAIN: &[u8] = b"bot-loop/approval/v2\0";
+pub const DOMAIN: &[u8] = b"ai-workkit/approval/v2\0";
 pub const MAX_ENVELOPE_BYTES: usize = 16 * 1024;
 /// 첨부 하나의 형식 상한. 파라미터별 상한은 액션 유형 정의가 더 좁게 둔다.
 pub const MAX_ATTACHMENT_BYTES: i64 = 1024 * 1024;
