@@ -268,7 +268,7 @@ impl Handler for MuteAlert {
 mod tests {
     use std::sync::Arc;
 
-    use super::super::testing::{APPROVED_AT, Mock, TOKEN, approval};
+    use super::super::testing::{APPROVED_AT, Mock, TOKEN, approval, assert_settling};
     use super::*;
     use crate::config::AlertmanagerAuth;
 
@@ -530,6 +530,22 @@ mod tests {
             Err(ExecuteError::NotApplied("http_400".into()))
         );
         assert_eq!(mock.log(), [POST]);
+    }
+
+    /// 응답을 잃은 음소거가 늦게 반영된다. 변경 호출 1번의 시간 제한 20초 동안은 기다린다.
+    #[test]
+    fn late_silence_after_lost_response() {
+        let mock = Mock::new("mute-late");
+        mock.on(POST, 502, &json!({}));
+        mock.on(GET, 200, &json!([]));
+        let handler = handler(&mock, APPROVED_AT + 10);
+        let lost = ExecuteError::Unclear("http_502".into());
+        assert_eq!(handler.execute(&mute(), &Attachments::none()), Err(lost));
+        assert_settling(&handler, &mute(), 20);
+
+        mock.on(GET, 200, &json!([silence()]));
+        assert_eq!(handler.readback(&mute()), applied());
+        assert_eq!(mock.log(), [POST, GET, GET]);
     }
 
     #[test]

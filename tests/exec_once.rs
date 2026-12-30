@@ -237,6 +237,42 @@ fn unclear_error_is_not_failed() {
     assert_eq!((row.state, row.finished_at), (State::Unknown, None));
 }
 
+/// 응답이 끊긴 변경이 늦게 반영된다. 안 보이는 동안 같은 대상의 새 승인을 막고,
+/// 보이면 다시 부르지 않고 성공으로 확정한다.
+#[test]
+fn late_effect_is_confirmed_without_second_call() {
+    let (_dir, fake) = setup();
+    fake.set(|s| {
+        s.execute_error = Some(ExecuteError::Unclear("timeout".into()));
+        s.observation = Some(Observation::Absent);
+    });
+    let executor = fake.open();
+    let verdict = executor.run(&envelope("p-1", 'a')).unwrap();
+    assert_eq!(
+        (verdict.state, verdict.reason, verdict.detail.as_str()),
+        (State::Unknown, "settling", "timeout")
+    );
+    fake.now.store(NOW + SETTLE - 1, Ordering::SeqCst);
+    assert_eq!(executor.reconcile().unwrap().len(), 1);
+    assert_eq!(
+        refusal(&executor, &envelope("p-2", 'b')),
+        Refusal::Unresolved { nonce: nonce('a') }
+    );
+
+    fake.set(|s| s.observation = None);
+    assert_eq!(executor.reconcile().unwrap(), []);
+    let row = executor.find(&nonce('a')).unwrap().unwrap();
+    assert_eq!(
+        (row.state, row.reason.as_str()),
+        (State::Succeeded, "readback_ok")
+    );
+    assert_eq!(
+        refusal(&executor, &envelope("p-1", 'a')),
+        Refusal::AlreadyUsed(State::Succeeded)
+    );
+    assert_eq!((calls(&fake.dir), notices(&fake.dir)), (1, 0));
+}
+
 #[test]
 fn no_reader_stops_at_unknown_and_notifies_once() {
     let (_dir, fake) = setup();

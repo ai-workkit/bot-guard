@@ -310,7 +310,7 @@ mod tests {
     use serde_json::Value;
     use wiremock::ResponseTemplate;
 
-    use super::super::testing::{LOGIN, Mock, REPO, approval};
+    use super::super::testing::{LOGIN, Mock, REPO, approval, assert_settling};
     use super::*;
     use crate::approval::ParamValue;
 
@@ -720,6 +720,26 @@ mod tests {
         }
         mock.on(PULLS, 200, &json!([]));
         assert_eq!(handler.readback(&approval), Observation::Absent);
+    }
+
+    /// 브랜치나 PR을 만든 응답을 잃는다. 호출 5번의 시간 제한 100초 동안은 기다리고,
+    /// PR이 늦게 보이면 성공이다. 브랜치까지만 반영된 동안에는 성공이 아니다.
+    #[test]
+    fn late_pull_after_lost_response() {
+        for (name, lost_at) in [("pr-late-ref", POST_REF), ("pr-late-pull", POST_PULL)] {
+            let (mock, handler) = setup(name);
+            let (approval, files) = with_changes(&default_changes());
+            mock.on(lost_at, 502, &json!({}));
+            mock.on(PULLS, 200, &json!([]));
+            let lost = ExecuteError::Unclear("http_502".into());
+            assert_eq!(handler.execute(&approval, &files), Err(lost), "{lost_at}");
+            assert_settling(handler.as_ref(), &approval, 100);
+
+            mock.on(PULLS, 200, &json!([pull()]));
+            assert_eq!(handler.readback(&approval), applied(), "{lost_at}");
+            let writes = mock.log().iter().filter(|l| *l == lost_at).count();
+            assert_eq!(writes, 1, "{lost_at}");
+        }
     }
 
     #[test]

@@ -140,7 +140,7 @@ impl Handler for CreateIssue {
 mod tests {
     use serde_json::Value;
 
-    use super::super::testing::{LOGIN, Mock, REPO, TOKEN, issue_approval};
+    use super::super::testing::{LOGIN, Mock, REPO, TOKEN, assert_settling, issue_approval};
     use super::*;
     use crate::exec::handlers::github::sha256_hex;
 
@@ -288,6 +288,24 @@ mod tests {
             Err(ExecuteError::NotApplied("http_403".into()))
         );
         assert_eq!(mock.log(), [POST]);
+    }
+
+    /// 응답을 잃은 이슈 생성이 늦게 반영된다. 변경 호출 1번의 시간 제한 20초 동안은 기다린다.
+    #[test]
+    fn late_issue_after_lost_response() {
+        let (mock, handler, approval, files) = setup("issue-late");
+        mock.on(POST, 502, &json!({}));
+        mock.on(&list(1), 200, &json!([]));
+        let lost = ExecuteError::Unclear("http_502".into());
+        assert_eq!(handler.execute(&approval, &files), Err(lost));
+        assert_settling(handler.as_ref(), &approval, 20);
+
+        mock.on(&list(1), 200, &json!([issue()]));
+        assert!(matches!(
+            handler.readback(&approval),
+            Observation::Applied { .. }
+        ));
+        assert_eq!(mock.log(), [POST, &list(1), &list(1)]);
     }
 
     #[test]

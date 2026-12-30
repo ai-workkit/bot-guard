@@ -262,7 +262,7 @@ mod tests {
     use serde_json::{Value, json};
     use wiremock::ResponseTemplate;
 
-    use super::super::testing::{LOGIN, Mock, approval};
+    use super::super::testing::{LOGIN, Mock, approval, assert_settling};
     use super::*;
     use crate::approval::ParamValue;
     use crate::config::GithubConfig;
@@ -507,6 +507,24 @@ mod tests {
             let want = Err(ExecuteError::Unclear(format!("http_{status}")));
             assert_eq!(handler.execute(&approval, &files), want);
         }
+    }
+
+    /// 브랜치를 옮긴 응답을 잃는다. 커밋만 만들어진 동안에는 성공이 아니고,
+    /// 호출 6번의 시간 제한 120초 동안은 기다린다.
+    #[test]
+    fn late_ref_update_after_lost_response() {
+        let (mock, handler) = setup("late");
+        let (approval, files) = promotion();
+        mock.on(PATCH_REF, 502, &json!({}));
+        mock.on(COMMITS, 200, &json!([listed(OTHER, "다른 변경")]));
+        let lost = ExecuteError::Unclear("http_502".into());
+        assert_eq!(handler.execute(&approval, &files), Err(lost));
+        assert_settling(&handler, &approval, 120);
+
+        mock.on(COMMITS, 200, &json!([listed(COMMIT, &message())]));
+        assert_eq!(handler.readback(&approval), applied());
+        let patches = mock.log().iter().filter(|l| *l == PATCH_REF).count();
+        assert_eq!(patches, 1);
     }
 
     /// 브랜치를 옮기기 전의 실패는 상태 코드와 관계없이 적용되지 않은 것이다.
