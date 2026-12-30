@@ -199,6 +199,8 @@ mod tests {
         entries: Vec<BlockEntry>,
         /// 앞에서부터 이만큼의 `list`가 실패한다.
         unreadable: usize,
+        /// 앞에서부터 이만큼의 `list`는 항목이 아직 안 보인다.
+        hidden: usize,
         /// `add`가 넣지 않고 돌려주는 값.
         add_returns: Option<Result<(), ExecuteError>>,
         lists: usize,
@@ -228,6 +230,9 @@ mod tests {
             state.lists += 1;
             if state.lists <= state.unreadable {
                 return Err(BlocklistError::Malformed);
+            }
+            if state.lists <= state.hidden {
+                return Ok(Vec::new());
             }
             Ok(state.entries.clone())
         }
@@ -538,6 +543,16 @@ mod tests {
         let unreadable = undetermined("blocklist_unreadable");
         assert_eq!(handler.readback(&block()), unreadable);
         assert_eq!(fake.lists(), 3);
+    }
+
+    /// 응답을 잃은 차단이 되읽기 도중에 늦게 보인다. 다시 넣지 않고 다시 읽어 확정한다.
+    #[test]
+    fn late_entry_is_found_by_next_attempt() {
+        let fake = Fake::default();
+        fake.set(|s| (s.hidden, s.entries) = (2, vec![entry()]));
+        let handler = handler(&fake, APPROVED_AT);
+        assert_eq!(handler.readback(&block()), applied());
+        assert_eq!((fake.lists(), fake.adds()), (3, 0));
     }
 
     #[test]

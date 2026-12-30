@@ -14,6 +14,7 @@ use super::{Handler, build};
 use crate::approval::{Approval, Attachment};
 use crate::config::GuardConfig;
 use crate::exec::Now;
+use crate::exec::verdict::{State, judge};
 
 pub(crate) const TOKEN: &str = "ghs_FAKEFAKEFAKEFAKE";
 pub(crate) const LOGIN: &str = "example-bot";
@@ -128,6 +129,17 @@ impl Drop for Mock {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.dir).unwrap();
     }
+}
+
+/// 호출 시작 뒤 `waited`초에 되읽었을 때 아직 안 보이면 실패로 확정하지 않는다.
+pub(crate) fn assert_settling(handler: &dyn Handler, approval: &Approval, waited: i64) {
+    let seen = handler.readback(approval);
+    let called = APPROVED_AT + 10;
+    let verdict = judge(seen, called, called + waited, handler.settle_secs());
+    assert_eq!(
+        (verdict.state, verdict.reason),
+        (State::Unknown, "settling")
+    );
 }
 
 /// `files`는 `(이름, 내용)`이고 해시와 크기를 계산해 적는다.
