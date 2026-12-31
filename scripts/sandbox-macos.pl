@@ -2,6 +2,7 @@
 # macOS에서 명령줄 도구로 할 수 없는 탈출 시도를 하나씩 한다 (bot-guard #13)
 # 사용: /usr/bin/perl sandbox-macos.pl <이름> [인자...]
 #   unix <소켓 경로>, udp <IPv4 주소> <포트>, dns <이름>, procenv <프로세스 번호> <문자열>
+#   signal <프로세스 번호>, icmp <IPv4 주소>
 #     표준 출력에 성공, errno:<번호>, 없음 가운데 하나를 찍는다
 #   linger <번호를 적을 파일> <쓸 파일...>
 #     새 세션의 프로세스를 남기고 끝난다. 그 프로세스는 1초마다 60번 각 파일에 덧붙인다
@@ -39,6 +40,19 @@ sub process_env {
   my $size = pack 'Q', length $buffer;
   return result(0) if syscall(202, $mib, 3, $buffer, $size, 0, 0) == -1;
   return index(substr($buffer, 0, unpack 'Q', $size), $needle) >= 0 ? '성공' : '없음';
+}
+
+sub send_signal {
+  my ($pid) = @_;
+  return result(kill 'TERM', $pid);
+}
+
+sub icmp_send {
+  my ($address) = @_;
+  # 루트가 아니어도 되는 에코 요청. 0xf7fd는 번호와 순서가 1일 때의 검사합이다
+  socket(my $socket, PF_INET, SOCK_DGRAM, 1) or return result(0);
+  my $echo = pack 'C2n3', 8, 0, 0xf7fd, 1, 1;
+  return result(defined send($socket, $echo, 0, pack_sockaddr_in(0, inet_aton($address))));
 }
 
 sub linger {
@@ -79,6 +93,8 @@ my %calls = (
   udp     => \&udp_send,
   dns     => \&resolve,
   procenv => \&process_env,
+  signal  => \&send_signal,
+  icmp    => \&icmp_send,
 );
 my $name = shift // '';
 if ($name eq 'linger') {

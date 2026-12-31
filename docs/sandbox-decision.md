@@ -90,7 +90,7 @@ macOS 27.0.1 arm64에서 모두 기대대로 나왔다. Linux는 `sandbox-escape
 - srt 0.0.84 한 버전만 시험했다. 설정 형식이 바뀔 수 있어(베타) 업그레이드 때 이 스크립트를 다시 돌린다
 - Linux는 GitHub Actions 러너에서만 확인했다. 실제 운영 호스트, 다른 배포판은 아님
 - 글롭 패턴 `denyRead`, 자식 프로세스 생성은 시험하지 않았다. 심볼릭 링크 우회와 `/proc` 경유 접근은 `scripts/sandbox-launcher.sh`가 시험한다
-- Linux의 UDP 접속과 DNS 질의를 통한 유출, 두 OS의 ICMP와 도메인 프런팅은 시험하지 않았다
+- Linux의 UDP 접속, DNS 질의, ICMP를 통한 유출과 두 OS의 도메인 프런팅은 시험하지 않았다
 - 존재하지 않는 경로에 대한 `denyRead`는 Linux에서 아무것도 숨기지 못한다고 README가 적는다. 정책 변환기는 경로가 있을 때만 적용하거나 실행을 거부해야 한다
 - `codex sandbox`의 `[permissions]` 프로필로 토큰 파일·환경 변수를 막을 수 있는지
 - `sandbox-exec`는 매뉴얼에 DEPRECATED로, SDK의 `sandbox.h`에 나중 버전에서 없어질 수 있다고 적혀 있다. 프로필 언어는 Apple이 외부 개발자용으로 문서화하지 않는다. 제거 시점은 모름. 없어지면 런처가 `backend_probe`로 거부한다. 근거는 [bg-13](design/tasks/bg-13.md)의 「`sandbox-exec`의 지원 상태」

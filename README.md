@@ -63,7 +63,7 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 | `scripts/sandbox-refused.sh` | 샌드박스를 띄울 수 없는 상태에서 런처가 거부하는지 확인 | 있음 |
 | `scripts/sandbox-filters.sh` | 실제 srt가 거는 seccomp 필터 수와, 하나만 걸렸을 때 런처가 거부하는지 확인(Linux) | 있음 |
 | `scripts/sandbox-syscall.pl` | 시스템 호출을 번호로 부르는 탈출 시험용 프로그램(Linux) | 있음 |
-| `scripts/sandbox-macos.pl` | 유닉스 소켓, UDP, DNS, 환경 변수, 새 세션 탈출 시험용 프로그램(macOS) | 있음 |
+| `scripts/sandbox-macos.pl` | 유닉스 소켓, UDP, DNS, ICMP, 신호, 환경 변수, 새 세션 탈출 시험용 프로그램(macOS) | 있음 |
 | `src/proxy/` | 읽기 전용 도구 프록시(`bot-guard proxy`) | 있음 |
 | `src/mcp.rs` | 도구 프록시를 부르는 stdio MCP 서버(`bot-guard mcp`) | 있음 |
 | `testdata/proxy/` | 프록시 설정 예시. 가장 작은 `proxy.toml`, GitHub 도구 아홉 개를 둔 `github.toml` | 있음 |
@@ -905,7 +905,7 @@ cargo deny --locked check
 - Linux에서 `cargo test`는 `unshare`로 사용자·마운트 네임스페이스를 만든다. 만들 수 없는 곳(AppArmor 제한이 켜진 Ubuntu, 권한 없는 컨테이너)에서는 실패한다
 - `io_uring`, `setns`, 마운트 호출과 커널 취약점을 쓰는 탈출은 시험하지 않았다. 컨테이너 안에서의 실행도 확인하지 못했다
 - macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처 자신의 환경은 `launcher_env`로 거부하고 다른 프로세스는 막지 못한다. 이 사실은 `scripts/sandbox-launcher.sh`의 「한계」 시나리오로 고정했다(#13)
-- UDP 접속과 DNS 질의는 macOS에서 막히는 것을 확인했다. Linux의 UDP·DNS, 두 OS의 ICMP, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
+- UDP 접속과 DNS 질의, ICMP는 macOS에서 막히는 것을 확인했다. Linux의 UDP·DNS·ICMP, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
 - 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API는 확인하지 못했다
 - `body_bytes`와 `calls_per_minute`의 알맞은 값은 정하지 못했다. 실제 에이전트의 호출 기록이 있어야 한다. 온톨로지 응답에서 결과 없음의 모양도 API가 없어 `empty` 판정에 넣지 못했다
