@@ -26,15 +26,15 @@ pub(super) struct BlockIp {
     never_block: Vec<Cidr>,
     readback_attempts: u32,
     readback_interval: Duration,
-    now: Now,
+    pub(super) now: Now,
 }
 
 /// 승인 문서와 설정만으로 정해지는 차단. 재시작 뒤에도 같은 값이 나온다.
-struct Block<'a> {
-    list: &'a dyn Blocklist,
+pub(super) struct Block<'a> {
+    pub(super) list: &'a dyn Blocklist,
     cidr: Cidr,
-    entry: BlockEntry,
-    external_ref: String,
+    pub(super) entry: BlockEntry,
+    pub(super) external_ref: String,
 }
 
 fn is_special(cidr: &Cidr) -> bool {
@@ -60,7 +60,19 @@ impl BlockIp {
         }
     }
 
-    fn read(&self, approval: &Approval) -> Result<Block<'_>, &'static str> {
+    /// `edge-1` 하나를 `list`로 둔 핸들러. 세 번까지 기다리지 않고 다시 읽는다.
+    #[cfg(test)]
+    pub(super) fn for_test(list: Box<dyn Blocklist>, now: i64) -> BlockIp {
+        BlockIp {
+            gateways: BTreeMap::from([("edge-1".into(), list)]),
+            never_block: Vec::new(),
+            readback_attempts: 3,
+            readback_interval: Duration::ZERO,
+            now: std::sync::Arc::new(move || now),
+        }
+    }
+
+    pub(super) fn read(&self, approval: &Approval) -> Result<Block<'_>, &'static str> {
         let proposal_id = proposal_id(approval)?;
         let gateway = text(approval, "gateway");
         let list = self.gateways.get(gateway).ok_or("gateway_unknown")?;
@@ -108,13 +120,13 @@ impl BlockIp {
         }
     }
 
-    fn observe(&self, approval: &Approval) -> Result<Observation, &'static str> {
-        let Block {
-            list,
-            entry: want,
-            external_ref,
-            ..
-        } = self.read(approval)?;
+    /// 목록을 다시 읽는다. `judge`가 값을 돌려주면 끝내고, 아니면 정한 횟수까지 읽는다.
+    /// 마지막 읽기가 실패했으면 오류다.
+    pub(super) fn poll<T>(
+        &self,
+        list: &dyn Blocklist,
+        judge: impl Fn(&[BlockEntry]) -> Option<T>,
+    ) -> Result<Option<T>, &'static str> {
         let mut last_read = Err("blocklist_unreadable");
         for attempt in 0..self.readback_attempts {
             if attempt > 0 {
@@ -125,27 +137,35 @@ impl BlockIp {
                 continue;
             };
             last_read = Ok(());
-            let Some(found) = entries.iter().find(|e| e.proposal_id == want.proposal_id) else {
-                continue;
-            };
-            let detail = if found.cidr != want.cidr {
-                "cidr"
-            } else if found.expires_at != want.expires_at {
-                "expires_at"
-            } else {
-                return Ok(Observation::Applied { external_ref });
-            };
-            return Ok(Observation::Mismatch {
-                external_ref,
-                detail: detail.into(),
-            });
+            if let Some(judged) = judge(&entries) {
+                return Ok(Some(judged));
+            }
         }
         last_read?;
-        if (self.now)() >= want.expires_at {
+        Ok(None)
+    }
+
+    fn observe(&self, approval: &Approval) -> Result<Observation, &'static str> {
+        let Block {
+            list,
+            entry: want,
+            external_ref,
+            ..
+        } = self.read(approval)?;
+        let seen = self.poll(list, |entries| {
+            let found = entries.iter().find(|e| e.proposal_id == want.proposal_id)?;
+            Some(want.differs(found))
+        })?;
+        match seen {
+            Some(None) => Ok(Observation::Applied { external_ref }),
+            Some(Some(detail)) => Ok(Observation::Mismatch {
+                external_ref,
+                detail: detail.into(),
+            }),
             // 정리 명령이 지웠을 수 있다
-            return Err("ended_before_readback");
+            None if (self.now)() >= want.expires_at => Err("ended_before_readback"),
+            None => Ok(Observation::Absent),
         }
-        Ok(Observation::Absent)
     }
 }
 
@@ -245,6 +265,10 @@ mod tests {
             }
             state.entries.push(entry.clone());
             Ok(())
+        }
+
+        fn remove(&self, _: &BlockEntry) -> Result<(), ExecuteError> {
+            unreachable!()
         }
 
         fn remove_expired(&self, _: i64) -> Result<Vec<BlockEntry>, BlocklistError> {

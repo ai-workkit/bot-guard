@@ -13,8 +13,8 @@ use rustix::fs::OFlags;
 
 use super::blocklist::{self, FileBlocklist};
 use super::{
-    Allowlist, AttachmentSource, Executor, Notifier, Now, Record, Refusal, Row, RunError, State,
-    StoreError, create_store, handlers,
+    Allowlist, AttachmentSource, Executor, Notifier, Now, Origins, Record, Refusal, Row, RunError,
+    State, StoreError, StoreOrigins, create_store, handlers,
 };
 use crate::actions::ActionTypes;
 use crate::approval::{self, MAX_ATTACHMENT_BYTES, MAX_ENVELOPE_BYTES};
@@ -282,13 +282,14 @@ fn read_config(config: &Path) -> Result<GuardConfig, sandbox::Refusal> {
 }
 
 impl Startup {
-    fn read(config: &Path) -> Result<Startup, sandbox::Refusal> {
+    fn read(config: &Path, store: &Path) -> Result<Startup, sandbox::Refusal> {
         let cfg = read_config(config)?;
         let exec = cfg.exec.ok_or_else(|| {
             sandbox::Refusal::new("exec_config_missing", "설정에 [exec] 절이 없습니다")
         })?;
         let clock: Now = Arc::new(now);
-        let handlers = handlers::build(&exec, &clock);
+        let origins: Arc<dyn Origins> = Arc::new(StoreOrigins::new(store, cfg.approval.clone()));
+        let handlers = handlers::build(&exec, &clock, &origins);
         let allowlist = ActionTypes::pinned()
             .map_err(|e| malformed(e.to_string()))
             .and_then(|types| {
@@ -369,7 +370,7 @@ fn run(
         approval: cfg,
         allowlist,
         tokens,
-    } = Startup::read(config)?;
+    } = Startup::read(config, store)?;
     let max = MAX_ENVELOPE_BYTES as u64;
     let envelope = if envelope == "-" {
         read_up_to(io::stdin(), max)
@@ -431,7 +432,7 @@ fn reconcile(config: &Path, store: &Path) -> Result<u8, sandbox::Refusal> {
         approval,
         allowlist,
         tokens,
-    } = Startup::read(config)?;
+    } = Startup::read(config, store)?;
     let executor = open(store, approval, allowlist).map_err(store_refusal)?;
     let before = executor.unresolved().map_err(store_refusal)?;
     let outcome = executor.reconcile();

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use bot_guard::actions::ActionTypes;
 use bot_guard::config::{ApprovalConfig, ExecConfig, GuardConfig};
 use bot_guard::exec::handlers::{self, Handler};
-use bot_guard::exec::{Allowlist, AttachmentError, Executor, Now, Refusal, RunError, State};
+use bot_guard::exec::{
+    Allowlist, AttachmentError, Executor, Now, Origins, Refusal, RunError, State, StoreOrigins,
+};
 use exec_support::*;
 use serde_json::{Value, json};
 
@@ -372,6 +374,7 @@ fn example_config_loads() {
     let handled: Vec<_> = exec.open_pr.iter().map(|e| e.repo.as_str()).collect();
     assert_eq!(exec.lists.strings["pr_repos"], handled);
     let now: Now = Arc::new(|| NOW);
-    let built = handlers::build(&exec, &now);
+    let origins: Arc<dyn Origins> = Arc::new(StoreOrigins::new("unused.db".as_ref(), cfg.approval));
+    let built = handlers::build(&exec, &now, &origins);
     Allowlist::new(ActionTypes::pinned().unwrap(), &exec, built, now).unwrap();
 }

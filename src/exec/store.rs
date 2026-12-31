@@ -188,31 +188,7 @@ impl Store {
     }
 
     fn select(&self, condition: &str, args: impl rusqlite::Params) -> Result<Vec<Row>, StoreError> {
-        let sql =
-            format!("SELECT {COLUMNS} FROM execution WHERE {condition} ORDER BY claimed_at, nonce");
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut rows = stmt.query(args)?;
-        let mut out = Vec::new();
-        while let Some(r) = rows.next()? {
-            let state: String = r.get(4)?;
-            out.push(Row {
-                nonce: r.get(0)?,
-                proposal_id: r.get(1)?,
-                action: r.get(2)?,
-                target: r.get(3)?,
-                state: State::parse(&state)
-                    .ok_or_else(|| StoreError::Corrupt(format!("모르는 상태: {state}")))?,
-                reason: r.get(5)?,
-                detail: r.get(6)?,
-                external_ref: r.get(7)?,
-                claimed_at: r.get(8)?,
-                calling_at: r.get(9)?,
-                finished_at: r.get(10)?,
-                notified_at: r.get(11)?,
-                resolved_by: r.get(12)?,
-            });
-        }
-        Ok(out)
+        select(&self.conn, condition, args)
     }
 
     pub(super) fn find(&self, nonce: &str) -> Result<Option<Row>, StoreError> {
@@ -251,11 +227,7 @@ impl Store {
     }
 
     pub(super) fn envelope(&self, nonce: &str) -> Result<Vec<u8>, StoreError> {
-        Ok(self.conn.query_row(
-            "SELECT envelope FROM execution WHERE nonce = ?1",
-            [nonce],
-            |r| r.get(0),
-        )?)
+        envelope(&self.conn, nonce)
     }
 
     /// `nonce`나 `proposal_id`가 이미 있으면 `false`. 유일성은 스키마가 보장한다.
@@ -371,6 +343,67 @@ impl Store {
             params![nonce, now],
         )?)
     }
+}
+
+fn select(
+    conn: &Connection,
+    condition: &str,
+    args: impl rusqlite::Params,
+) -> Result<Vec<Row>, StoreError> {
+    let sql =
+        format!("SELECT {COLUMNS} FROM execution WHERE {condition} ORDER BY claimed_at, nonce");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(args)?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        let state: String = r.get(4)?;
+        out.push(Row {
+            nonce: r.get(0)?,
+            proposal_id: r.get(1)?,
+            action: r.get(2)?,
+            target: r.get(3)?,
+            state: State::parse(&state)
+                .ok_or_else(|| StoreError::Corrupt(format!("모르는 상태: {state}")))?,
+            reason: r.get(5)?,
+            detail: r.get(6)?,
+            external_ref: r.get(7)?,
+            claimed_at: r.get(8)?,
+            calling_at: r.get(9)?,
+            finished_at: r.get(10)?,
+            notified_at: r.get(11)?,
+            resolved_by: r.get(12)?,
+        });
+    }
+    Ok(out)
+}
+
+fn envelope(conn: &Connection, nonce: &str) -> Result<Vec<u8>, StoreError> {
+    Ok(conn.query_row(
+        "SELECT envelope FROM execution WHERE nonce = ?1",
+        [nonce],
+        |r| r.get(0),
+    )?)
+}
+
+/// 성공으로 끝난 행과 그 봉투. 새것부터. `column`은 코드에 적은 이름이다.
+/// 읽기 전용으로 따로 연다. 실행하는 동안 `Store`의 연결은 `Executor`가 쓰고 있다.
+pub(super) fn succeeded(
+    path: &Path,
+    action: &str,
+    column: &'static str,
+    value: &str,
+) -> Result<Vec<(Row, Vec<u8>)>, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    let condition = format!("state = 'succeeded' AND action = ?1 AND {column} = ?2");
+    select(&conn, &condition, [action, value])?
+        .into_iter()
+        .rev()
+        .map(|row| {
+            let bytes = envelope(&conn, &row.nonce)?;
+            Ok((row, bytes))
+        })
+        .collect()
 }
 
 fn one_row(changed: usize) -> Result<(), StoreError> {

@@ -19,7 +19,7 @@ pub struct GuardConfig {
     pub exec: Option<ExecConfig>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ApprovalConfig {
     pub min_approvers: usize,
     pub max_ttl_secs: i64,
@@ -29,7 +29,7 @@ pub struct ApprovalConfig {
     pub actions: ActionDefs,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct KeyRing(BTreeMap<String, VerifyingKey>);
 
 impl KeyRing {

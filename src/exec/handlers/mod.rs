@@ -8,8 +8,12 @@ mod open_pr;
 mod promote_deploy;
 #[cfg(test)]
 pub(super) mod testing;
+mod unblock_ip;
+mod unmute_alert;
 
-use super::{Attachments, Now};
+use std::sync::Arc;
+
+use super::{Attachments, Now, Origins};
 use crate::approval::Approval;
 use crate::config::ExecConfig;
 use block_ip::BlockIp;
@@ -18,6 +22,8 @@ use github::GitHub;
 use mute_alert::MuteAlert;
 use open_pr::OpenPr;
 use promote_deploy::PromoteDeploy;
+use unblock_ip::UnblockIp;
+use unmute_alert::UnmuteAlert;
 
 /// 구현한 핸들러 이름. handlers.txt와 같다.
 pub const NAMES: &[&str] = &[
@@ -26,10 +32,16 @@ pub const NAMES: &[&str] = &[
     "mute_alert",
     "open_pr",
     "promote_deploy",
+    "unblock_ip",
+    "unmute_alert",
 ];
 
-/// 설정이 있는 핸들러만 만든다.
-pub fn build(cfg: &ExecConfig, now: &Now) -> Vec<(&'static str, Box<dyn Handler>)> {
+/// 설정이 있는 핸들러만 만든다. 되돌리기 핸들러는 원래 실행을 `origins`에서 찾는다.
+pub fn build(
+    cfg: &ExecConfig,
+    now: &Now,
+    origins: &Arc<dyn Origins>,
+) -> Vec<(&'static str, Box<dyn Handler>)> {
     let mut handlers: Vec<(&'static str, Box<dyn Handler>)> = Vec::new();
     if let Some(block_ip) = &cfg.block_ip {
         handlers.push(("block_ip", Box::new(BlockIp::new(block_ip, now))));
@@ -58,6 +70,20 @@ pub fn build(cfg: &ExecConfig, now: &Now) -> Vec<(&'static str, Box<dyn Handler>
                 }),
             ));
         }
+    }
+    if let Some(block_ip) = &cfg.block_ip {
+        let handler = UnblockIp {
+            block: BlockIp::new(block_ip, now),
+            origins: origins.clone(),
+        };
+        handlers.push(("unblock_ip", Box::new(handler)));
+    }
+    if let Some(alertmanager) = &cfg.alertmanager {
+        let handler = UnmuteAlert {
+            mute: MuteAlert::new(alertmanager, now),
+            origins: origins.clone(),
+        };
+        handlers.push(("unmute_alert", Box::new(handler)));
     }
     handlers
 }
@@ -91,6 +117,7 @@ pub trait Handler: Send + Sync {
     fn check(&self, approval: &Approval, attachments: &Attachments) -> Result<(), String>;
     /// 바깥 시스템을 바꾸는 호출. 스스로 재시도하지 않는다. 시간 제한을 반드시 둔다.
     /// 죽은 프로세스는 응답을 잃으므로 `proposal_id`를 대상에 남겨 되읽기 때 찾을 수 있게 한다.
+    /// 표식을 남길 자리가 없는 되돌리기는 원래 실행의 대상이 어떤 상태인지로 찾는다.
     fn execute(&self, approval: &Approval, attachments: &Attachments) -> Result<(), ExecuteError>;
     /// 읽기만 한다. 재시작 뒤 새 프로세스에서 첨부 없이 승인 내용만으로 답할 수 있어야 한다.
     fn readback(&self, approval: &Approval) -> Observation;
@@ -122,26 +149,39 @@ mod tests {
         let now: Now = Arc::new(|| 0);
         let example = include_str!("../../../guard.toml.example");
         let names = |cfg: &ExecConfig| -> Vec<&str> {
-            build(cfg, &now).iter().map(|(name, _)| *name).collect()
+            let handlers = build(cfg, &now, &testing::no_origins());
+            handlers.iter().map(|(name, _)| *name).collect()
         };
         let mut cfg = GuardConfig::from_toml_str(example).unwrap().exec.unwrap();
         assert_eq!(names(&cfg), NAMES);
 
         let github = cfg.github.take();
-        assert_eq!(names(&cfg), ["block_ip", "mute_alert"]);
+        assert_eq!(
+            names(&cfg),
+            ["block_ip", "mute_alert", "unblock_ip", "unmute_alert"]
+        );
 
         cfg.github = github;
         cfg.alertmanager = None;
         assert_eq!(
             names(&cfg),
-            ["block_ip", "create_issue", "open_pr", "promote_deploy"]
+            [
+                "block_ip",
+                "create_issue",
+                "open_pr",
+                "promote_deploy",
+                "unblock_ip"
+            ]
         );
 
         cfg.promote = None;
-        assert_eq!(names(&cfg), ["block_ip", "create_issue", "open_pr"]);
+        assert_eq!(
+            names(&cfg),
+            ["block_ip", "create_issue", "open_pr", "unblock_ip"]
+        );
 
         cfg.github = None;
-        assert_eq!(names(&cfg), ["block_ip"]);
+        assert_eq!(names(&cfg), ["block_ip", "unblock_ip"]);
 
         cfg.block_ip = None;
         assert!(names(&cfg).is_empty());
