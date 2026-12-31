@@ -517,7 +517,7 @@ public_key = "<base64url 무패딩 32바이트>"
 | `allow.targets` | 1~64개, 각 1~1024바이트. 전체 일치, 또는 맨 끝의 `*` 하나로 앞부분 일치. `"*"`는 모든 대상 |
 | `allow.approvals` | 정의의 `submission.approvals` 이상 16 이하 |
 | `exec.lists.<이름>` | 정의의 `config.<이름>`. 문자열 0~1024개, 각 1~1024바이트, 겹치지 않음 |
-| `exec.windows.<이름>` | `start`, `end`는 시간대가 있는 TOML 날짜·시각이고 `start < end`. 금지 시간이 없으면 `<이름> = []` |
+| `exec.windows.<이름>` | `start`, `end`는 시간대가 있는 TOML 날짜·시각이고 `start < end`. 금지 시간이 없으면 `<이름> = []`. 초 단위로 적음. 초 아래가 있으면 금지 시간을 넓혀 읽음 |
 
 - 핸들러 이름은 정의의 `effect.handler`에서 읽음. `guard.toml`에 적지 않음
 - 허용한 액션이 가리키는 목록, 시간대, 규칙, 핸들러가 하나라도 없으면 `Allowlist`를 만들지 않음(`ConfigError::BadExec`)
@@ -939,7 +939,7 @@ cargo deny --locked check
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다
 - 온톨로지에 결과를 보내는 것은 mock 서버와, `ontology` 14c9d3e의 처리기를 Postgres 18에 붙여 띄운 127.0.0.1의 서버로 확인했다. 뒤쪽은 `bot-guard exec run`으로 `block_ip`의 성공과 실패를 보내고, 다시 보낸 결과가 하나로 남는 것, 이미 거절된 제안과 없는 제안의 거부를 봤다. 배포한 온톨로지와 `report`의 주기 실행은 확인하지 못했다
-- `execute` 단계 규칙 다섯의 판정이 `ontology`의 Go 구현과 같은 것을 공용 벡터로 확인했다. 초 아래가 있는 금지 시간대는 판정이 다르다. 이 저장소는 금지 시간을 초 단위로 넓혀 거부하고 `ontology`는 통과시킨다. 초 단위로 적으면 같다. 어느 쪽으로 맞출지는 정하지 않았다(`ontology#32`)
+- `execute` 단계 규칙 다섯의 판정이 `ontology`의 Go 구현과 같은 것을 공용 벡터로 확인했다. `exec.windows`의 시각은 초 단위로 적는다. 초 아래가 있으면 `ontology`는 시작을 거부하고 이 저장소는 금지 시간을 넓혀 읽는다(`ontology#32`)
 - 공통 기록은 시험용 핸들러로 만든 27줄을 `bot-record` 8c893a0의 `botrecord-emit`에 넣어 형식 검사를 통과하는 것을 확인했다. 받는 서버가 없는 상태였다. 실제 Collector와 Langfuse까지 보낸 결과, 일일 대사와 맞는지는 확인하지 못했다. 기록을 보내는 쪽은 아직 연결하지 않았다
 - `bot-approval`이 `bind_sha: none`인 액션의 `bound_sha`를 비우는지는 확인하지 못했다. 비우지 않으면 `bound_sha_unexpected`로 거부된다
 - 자기 승인은 확인하지 못한다. 승인 문서에 제안자가 없다. `bot-approval`이 맡는다
