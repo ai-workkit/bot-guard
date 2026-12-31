@@ -295,7 +295,7 @@ pub fn verify(envelope_bytes: &[u8], cfg: &ApprovalConfig, now_unix: i64)
 갱신 규칙.
 
 - 벡터를 바꾸면 bot-guard PR을 먼저 병합하고 `bot-approval`이 커밋 SHA를 적어 복사
-- 이미 있는 벡터의 `expect`를 느슨하게 바꾸는 변경은 `AGENTS.md`의 사람 리뷰 두 명 대상
+- 이미 있는 벡터의 `expect`를 느슨하게 바꾸는 변경은 `AGENTS.md`의 리뷰 절차 대상
 
 ## 검증 명령
 
