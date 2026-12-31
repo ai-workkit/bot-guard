@@ -53,6 +53,19 @@ impl Token {
         format!("Bearer {}", self.0)
     }
 
+    /// 16진 64자로 적은 32바이트 키. 다른 내용이면 None.
+    pub(crate) fn key(&self) -> Option<[u8; 32]> {
+        let digits = self.0.as_bytes();
+        if digits.len() != 64 || !digits.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let mut key = [0; 32];
+        for (i, byte) in key.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&self.0[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(key)
+    }
+
     pub(crate) fn appears_in(&self, bytes: &[u8]) -> bool {
         bytes.windows(self.0.len()).any(|w| w == self.0.as_bytes())
     }
@@ -93,6 +106,17 @@ mod tests {
         .enumerate()
         {
             assert!(read(&format!("bad{i}"), bad.as_bytes()).is_err(), "{i}");
+        }
+    }
+
+    #[test]
+    fn key_is_64_hex_digits() {
+        let key = |text: &str| read("key", text.as_bytes()).unwrap().key();
+        let mut want = [0xab; 32];
+        want[0] = 0x01;
+        assert_eq!(key(&format!("01{}", "aB".repeat(31))), Some(want));
+        for bad in ["ab".repeat(31), "ab".repeat(33), "ag".repeat(32)] {
+            assert_eq!(key(&bad), None, "{bad}");
         }
     }
 

@@ -44,14 +44,15 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 | `src/lib.rs` | 크레이트 루트 | 있음 |
 | `src/parse_error.rs` | 정책 파일, `guard.toml`, 프록시 설정의 해석 오류 문구 | 있음 |
 | `src/token.rs` | 토큰 파일 읽기. 프록시와 실행기가 함께 씀 | 있음 |
+| `src/reqauth.rs` | 온톨로지에 보내는 요청의 HMAC 서명 | 있음 |
 | `src/approval/` | 승인 문서 해석과 ed25519 검증 | 있음 |
-| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager·승격·IP 차단 핸들러) | 있음 |
+| `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager·승격·IP 차단 핸들러, 온톨로지 주소와 키) | 있음 |
 | `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
 | `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
 | `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
 | `testdata/bot-record/` | 고정한 `bot-record` 커밋과 그 스키마의 속성 이름 | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), 되돌릴 원래 실행 찾기(`origin.rs`), 차단 목록 파일(`blocklist.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), 되돌릴 원래 실행 찾기(`origin.rs`), 차단 목록 파일(`blocklist.rs`), 온톨로지에 결과 보내기(`report.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
 | `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`), IP 차단(`block_ip.rs`), 차단 해제(`unblock_ip.rs`), 음소거 해제(`unmute_alert.rs`), 배포 되돌리기(`rollback_deploy.rs`), 이슈 닫기(`close_issue.rs`), 리뷰 철회(`dismiss_review_comment.rs`). 이름 목록은 `handlers.txt` | 있음 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
@@ -87,6 +88,7 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 
 - `bot-approval`: 승인 규칙을 적용하고 승인 문서에 서명한다. 서명 발급과 공개 키 배포는 `ai-workkit/bot-approval#12`. bot-approval의 IP 차단 핸들러는 이 저장소로 옮긴다(#20)
 - `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 만든다(「실행 결과 공통 기록」). `reconcile` 기대 목록에는 `min_runs: 0`으로 등록한다(`ai-workkit/bot-record#34`)
+- `ontology`: 끝난 실행의 결과를 제안 기록에 보낸다(「실행 결과 보내기」). `ai-workkit/ontology#31`의 남은 일
 - `deploy-check`, `ops-board`, `work-bot`: 실행기의 동작(promote, 이슈 생성, PR 열기, IP 차단)을 쓴다
 - `ui-qa`, `work-bot`: 샌드박스 런처와 도구 프록시를 쓴다
 
@@ -759,24 +761,26 @@ login = "example-publisher[bot]"
 bot-guard exec init --store <DB 경로>
 bot-guard exec run --config <guard.toml> --store <DB 경로> --envelope <파일|-> [--attachment <이름>=<파일|->]...
 bot-guard exec reconcile --config <guard.toml> --store <DB 경로>
+bot-guard exec report --config <guard.toml> --store <DB 경로>
 bot-guard exec cleanup --config <guard.toml>
 ```
 
 - 옵션은 적은 순서만 받음. `-`는 표준 입력이고 전체에서 한 번만 쓸 수 있음. 파일은 일반 파일만 받음
 - 설정 파일은 65536바이트 이하. 토큰을 받는 옵션과 환경 변수는 없음
-- `run`과 `reconcile`은 시작할 때 설정에 있는 토큰 파일을 모두 읽어 보고 하나라도 틀리면 거부함
+- `run`, `reconcile`, `report`는 시작할 때 설정에 있는 토큰 파일과 온톨로지 키 파일을 모두 읽어 보고 하나라도 틀리면 거부함
 - `init` 직후에는 만든 시각에서 `clock_skew_secs`가 지나기 전에 승인된 건을 `predates_store`로 거부함
 - 표준 출력은 「실행 결과 공통 기록」의 JSON 줄뿐. `run`은 한 줄, `reconcile`은 이번에 확정한 미확인마다 한 줄
 - 기록 줄에 토큰이 있거나 토큰 파일을 다시 읽지 못하면 줄을 쓰지 않음
 - 표준 오류는 `bot-guard: exec: ` 줄. `run`은 `nonce`, `state`, `reason`, `reconcile`은 남은 미확인마다 `nonce`, `action`, `reason`
+- `report`는 끝났지만 온톨로지에 보내지 않은 결과를 모두 보냄. 실행하거나 되읽지 않고 표준 출력도 없음(아래 「실행 결과 보내기」)
 - 미확인 알림을 보낼 곳이 아직 없어 `reconcile`은 부를 때마다 보내지 못했다는 줄을 남김
 - `cleanup`은 `exec.block_ip`의 게이트웨이마다 만료된 차단만 지우고 다시 읽어 확인함. 한 곳이 실패해도 나머지를 계속함. 저장소와 토큰 파일은 읽지 않음
 - `cleanup`은 게이트웨이마다 기록 줄 하나와 표준 오류 한 줄(`gateway`, 지운 수 `removed` 또는 실패 `reason`)을 씀
 
 | 종료 코드 | 뜻 |
 |---|---|
-| 0 | `run`은 `succeeded`. `init`은 만듦. `reconcile`은 남은 미확인 없음. `cleanup`은 모든 게이트웨이 성공 |
-| 1 | `failed`. `cleanup`은 실패한 게이트웨이가 있음 |
+| 0 | `run`은 `succeeded`. `init`은 만듦. `reconcile`은 남은 미확인 없음. `report`는 모두 기록됨. `cleanup`은 모든 게이트웨이 성공 |
+| 1 | `failed`. `report`는 보내지 못했거나 온톨로지가 거부한 결과가 있음. `cleanup`은 실패한 게이트웨이가 있음 |
 | 3 | `unknown`이거나 호출 뒤 저장 실패. `reconcile`은 미확인이 남음 |
 | 4 | 실행은 끝났고 기록 줄을 쓰지 못함. 상태는 표준 오류와 저장소에 있음 |
 | 125 | 바깥 시스템을 바꾸기 전에 거부. 표준 오류 마지막 줄이 `bot-guard: refused: <코드>: <설명>` |
@@ -784,6 +788,25 @@ bot-guard exec cleanup --config <guard.toml>
 - 거부 코드는 `usage`, `config_unreadable`, `config_malformed`, `exec_config_missing`, `token_unavailable`, `envelope_unreadable`, `store`와 승인 검증·첨부의 코드, `predates_store`, `already_used`, `unresolved_target`, `not_allowed`. `not_allowed`의 안쪽 코드는 설명과 기록 줄의 `bot.refusal`에 있음
 - 봉투를 읽은 뒤의 거부는 기록 줄도 씀. 쓰지 못해도 125
 - 기록 줄 실패가 겹치면 1과 3이 먼저
+
+### 실행 결과 보내기
+
+`[exec.ontology]`가 있으면 끝난 실행의 결과를 `ontology`의 `POST /v1/proposals/<제안 ID>/executions`에 보낸다. 계약은 `docs/design/v0.1-executor.md`의 「실행 결과 보내기」 절.
+
+| 키 | 규칙 |
+|---|---|
+| `exec.ontology.base_url` | `https://<호스트>[:포트]` 또는 `http://127.0.0.1:<포트>` |
+| `exec.ontology.key_file` | 절대 경로. 호출자 `guard`의 요청 서명 키(16진 64자). 권한 규칙은 토큰 파일과 같음 |
+
+- 원본은 실행 저장소다. 보내기에 실패해도 실행 결과, 기록 줄, `run`과 `reconcile`의 종료 코드는 그대로고 액션을 다시 실행하지 않는다. 표준 오류에 `nonce=<nonce> ontology=unsent reason=<이유>`만 남는다
+- `run`은 방금 끝난 건을, `reconcile`은 이번에 확정한 건을 저장소 잠금을 푼 뒤 한 번 보낸다. 온톨로지가 답하지 않으면 `run`이 6초까지 늦게 끝난다
+- 못 보낸 건은 `bot-guard exec report`가 보낸다. 주기적으로 부른다. 다른 실행기가 도는 동안 불러도 된다. 잇따라 세 건이 실패하면 멈추고 나머지는 다음에 보낸다
+- `succeeded`와 `failed`만 보낸다. `unknown`은 `reconcile`이나 사람이 확정한 뒤에 보낸다. 실행하기 전의 거부는 저장소에 행이 없어 보내지 않는다
+- 보낸 건은 `<DB 경로>.sent`(SQLite, 권한 0600)에 적는다. 실행 저장소는 고치지 않는다. 이 파일을 지우면 모두 다시 보내고, 온톨로지는 같은 `nonce`를 하나로 기록한다
+- 온톨로지가 `bad_request`, `unknown_proposal`, `proposal_closed`, `execution_conflict`, `action_changed`, `too_large`로 답하면 `ontology=refused`를 남기고 다시 보내지 않는다. 그 밖의 답(401, 403, 5xx, 코드가 다른 4xx)은 다음에 다시 보낸다
+- 원인을 고친 뒤 거부된 건을 다시 보내려면 `<DB 경로>.sent`를 지우고 `report`를 부른다
+- 본문에 토큰이나 키가 있으면 보내지 않고 `reason=secret`을 남긴다
+- 절이 없으면 보내지 않는다. `run`과 `reconcile`은 이를 알리지 않고 `report`는 `exec_config_missing`으로 거부한다. 결과는 저장소에 남으므로 나중에 절을 더하고 `report`를 부르면 처음부터 보낸다
 
 ## 실행 결과 공통 기록
 
@@ -886,6 +909,7 @@ cargo deny --locked check
 - 허용 목록은 시험용 핸들러로 확인했다
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다
+- 온톨로지에 결과를 보내는 것은 mock 서버와, `ontology` 14c9d3e의 처리기를 Postgres 18에 붙여 띄운 127.0.0.1의 서버로 확인했다. 뒤쪽은 `bot-guard exec run`으로 `block_ip`의 성공과 실패를 보내고, 다시 보낸 결과가 하나로 남는 것, 이미 거절된 제안과 없는 제안의 거부를 봤다. 배포한 온톨로지와 `report`의 주기 실행은 확인하지 못했다
 - 규칙 판정이 `ontology`의 Go 구현과 같은지는 확인하지 못했다. 공용 벡터가 아직 없다(`ontology#31`, `ontology#32`). 특수 대역 표와 금지 시간대의 모양은 이 저장소의 설계 문서에서 정한 값이다
 - 공통 기록은 시험용 핸들러로 만든 27줄을 `bot-record` 8c893a0의 `botrecord-emit`에 넣어 형식 검사를 통과하는 것을 확인했다. 받는 서버가 없는 상태였다. 실제 Collector와 Langfuse까지 보낸 결과, 일일 대사와 맞는지는 확인하지 못했다. 기록을 보내는 쪽은 아직 연결하지 않았다
 - `bot-approval`이 `bind_sha: none`인 액션의 `bound_sha`를 비우는지는 확인하지 못했다. 비우지 않으면 `bound_sha_unexpected`로 거부된다

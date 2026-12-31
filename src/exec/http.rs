@@ -16,7 +16,7 @@ use crate::token::Token;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_BODY_BYTES: u64 = 16_777_216;
-const USER_AGENT: &str = concat!("bot-guard/", env!("CARGO_PKG_VERSION"));
+pub(super) const USER_AGENT: &str = concat!("bot-guard/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Failure {
@@ -47,6 +47,17 @@ impl From<Failure> for String {
     }
 }
 
+impl From<ureq::Error> for Failure {
+    /// ureq의 오류 문자열에는 주소가 들어 있어 종류만 옮긴다.
+    fn from(error: ureq::Error) -> Failure {
+        match error {
+            ureq::Error::Timeout(_) => Failure::Timeout,
+            ureq::Error::BodyExceedsLimit(_) => Failure::TooLarge,
+            _ => Failure::Transport,
+        }
+    }
+}
+
 impl From<Failure> for ExecuteError {
     /// 바꾸는 호출의 실패 분류. 적용되지 않은 것이 확실할 때만 `NotApplied`다.
     fn from(failure: Failure) -> ExecuteError {
@@ -58,6 +69,19 @@ impl From<Failure> for ExecuteError {
             _ => ExecuteError::Unclear(failure.into()),
         }
     }
+}
+
+/// 리다이렉트를 따라가거나 환경 변수의 프록시를 쓰면 토큰이 다른 곳으로 나간다.
+pub(super) fn agent(connect: Duration, total: Duration) -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .proxy(None)
+        .max_idle_connections(0)
+        .timeout_connect(Some(connect))
+        .timeout_global(Some(total))
+        .build()
+        .new_agent()
 }
 
 /// 토큰 하나로 부르는 서버 하나.
@@ -81,21 +105,11 @@ impl Api {
         connect: Duration,
         total: Duration,
     ) -> Api {
-        // 리다이렉트를 따라가거나 환경 변수의 프록시를 쓰면 토큰이 다른 곳으로 나간다
-        let agent = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .proxy(None)
-            .max_idle_connections(0)
-            .timeout_connect(Some(connect))
-            .timeout_global(Some(total))
-            .build()
-            .new_agent();
         Api {
             base_url: base_url.to_owned(),
             token_file,
             accept,
-            agent,
+            agent: agent(connect, total),
         }
     }
 
@@ -146,23 +160,16 @@ impl Api {
             request = request.header("Authorization", token.bearer());
         }
         let request = request.body(body).map_err(|_| Failure::Transport)?;
-        // ureq의 오류 문자열에는 주소가 들어 있어 종류만 옮긴다
-        let failure = |error: ureq::Error| match error {
-            ureq::Error::Timeout(_) => Failure::Timeout,
-            ureq::Error::BodyExceedsLimit(_) => Failure::TooLarge,
-            _ => Failure::Transport,
-        };
-        let mut response = self.agent.run(request).map_err(failure)?;
+        let mut response = self.agent.run(request)?;
         let code = response.status().as_u16();
         if code != expect {
             return Err(Failure::Status(code));
         }
-        response
+        Ok(response
             .body_mut()
             .with_config()
             .limit(MAX_BODY_BYTES)
-            .read_to_vec()
-            .map_err(failure)
+            .read_to_vec()?)
     }
 }
 

@@ -1,4 +1,4 @@
-//! `bot-guard exec init`, `run`, `reconcile`, `cleanup`. 계약은 `docs/design/v0.1-executor.md`의 #25, #20 절.
+//! `bot-guard exec init`, `run`, `reconcile`, `report`, `cleanup`. 계약은 `docs/design/v0.1-executor.md`의 #25, #20 절.
 //! 표준 출력에는 기록 줄만, 표준 오류에는 고정 코드와 설명만 쓴다.
 
 use std::ffi::{OsStr, OsString};
@@ -12,6 +12,7 @@ use jiff::Timestamp;
 use rustix::fs::OFlags;
 
 use super::blocklist::{self, FileBlocklist};
+use super::report::{self, Ontology, Outcome};
 use super::{
     Allowlist, AttachmentSource, Executor, Notifier, Now, Origins, Record, Refusal, Row, RunError,
     State, StoreError, StoreOrigins, create_store, handlers,
@@ -25,6 +26,7 @@ use crate::token::Token;
 const USAGE: &str = "bot-guard exec init --store <DB 경로> | \
      bot-guard exec run --config <파일> --store <DB 경로> --envelope <파일|-> [--attachment <이름>=<파일|->]... | \
      bot-guard exec reconcile --config <파일> --store <DB 경로> | \
+     bot-guard exec report --config <파일> --store <DB 경로> | \
      bot-guard exec cleanup --config <파일>";
 const MAX_CONFIG_BYTES: u64 = 65_536;
 
@@ -48,6 +50,7 @@ pub fn main(args: &[OsString]) -> Result<u8, sandbox::Refusal> {
             attachments,
         } => run(config, store, envelope, attachments),
         Command::Reconcile { config, store } => reconcile(config, store),
+        Command::Report { config, store } => report(config, store),
         Command::Cleanup { config } => cleanup(config),
     }
 }
@@ -80,6 +83,10 @@ enum Command<'a> {
         config: &'a Path,
         store: &'a Path,
     },
+    Report {
+        config: &'a Path,
+        store: &'a Path,
+    },
     Cleanup {
         config: &'a Path,
     },
@@ -98,6 +105,12 @@ impl Command<'_> {
             }),
             ("reconcile", [[c, config], [s, store]]) if c == "--config" && s == "--store" => {
                 Some(Command::Reconcile {
+                    config: Path::new(config),
+                    store: Path::new(store),
+                })
+            }
+            ("report", [[c, config], [s, store]]) if c == "--config" && s == "--store" => {
+                Some(Command::Report {
                     config: Path::new(config),
                     store: Path::new(store),
                 })
@@ -166,6 +179,7 @@ fn read_up_to(input: impl Read, max: u64) -> io::Result<Vec<u8>> {
 
 /// 설정에 있는 토큰 파일과 시작할 때의 값.
 struct Tokens {
+    /// 요청 서명 키는 없다. 실행하는 동안 그 파일이 사라져도 기록 줄은 나가야 한다.
     files: Vec<PathBuf>,
     at_start: Vec<Token>,
 }
@@ -182,14 +196,30 @@ impl Tokens {
         Ok(Tokens { files, at_start })
     }
 
-    /// 실행하는 동안 교체됐을 수 있어 쓰기 직전에 다시 읽은 토큰도 찾는다.
-    fn write_record(&self, record: &Record) -> Result<(), String> {
+    /// 유출 검사. 실행하는 동안 교체됐을 수 있어 내보내기 직전에 다시 읽은 토큰도 찾는다.
+    fn leaked(&self) -> Result<impl Fn(&[u8]) -> bool + '_, String> {
         let current = read_tokens(&self.files).map_err(|why| format!("토큰 파일: {why}"))?;
-        let leaked = |bytes: &[u8]| {
+        Ok(move |bytes: &[u8]| {
             let mut tokens = self.at_start.iter().chain(&current);
             tokens.any(|token| token.appears_in(bytes))
+        })
+    }
+
+    fn write_record(&self, record: &Record) -> Result<(), String> {
+        print_record(record, &self.leaked()?)
+    }
+
+    /// `[exec.ontology]`가 없으면 None. 키도 유출 검사에 넣는다.
+    fn ontology(&mut self, cfg: &ExecConfig) -> Result<Option<Ontology>, &'static str> {
+        let Some(ontology) = &cfg.ontology else {
+            return Ok(None);
         };
-        print_record(record, &leaked)
+        let token = Token::read(&ontology.key_file)?;
+        let key = token
+            .key()
+            .ok_or("온톨로지 요청 서명 키는 16진 64자여야 합니다")?;
+        self.at_start.push(token);
+        Ok(Some(Ontology::new(&ontology.base_url, key)))
     }
 
     /// 거부의 기록 줄을 쓰고 표준 오류에 적을 거부를 만든다. 기록에 실패해도 거부는 그대로다.
@@ -262,6 +292,7 @@ struct Startup {
     approval: ApprovalConfig,
     allowlist: Allowlist,
     tokens: Tokens,
+    ontology: Option<Ontology>,
 }
 
 fn malformed(why: String) -> sandbox::Refusal {
@@ -281,12 +312,27 @@ fn read_config(config: &Path) -> Result<GuardConfig, sandbox::Refusal> {
     GuardConfig::from_toml_str(text).map_err(|e| malformed(e.to_string()))
 }
 
+fn section_missing(name: &str) -> sandbox::Refusal {
+    sandbox::Refusal::new(
+        "exec_config_missing",
+        format!("설정에 [{name}] 절이 없습니다"),
+    )
+}
+
+/// 하나라도 읽지 못하면 거부한다.
+fn read_secrets(cfg: &ExecConfig) -> Result<(Tokens, Option<Ontology>), sandbox::Refusal> {
+    Tokens::read(cfg)
+        .and_then(|mut tokens| {
+            let ontology = tokens.ontology(cfg)?;
+            Ok((tokens, ontology))
+        })
+        .map_err(|why| sandbox::Refusal::new("token_unavailable", why))
+}
+
 impl Startup {
     fn read(config: &Path, store: &Path) -> Result<Startup, sandbox::Refusal> {
         let cfg = read_config(config)?;
-        let exec = cfg.exec.ok_or_else(|| {
-            sandbox::Refusal::new("exec_config_missing", "설정에 [exec] 절이 없습니다")
-        })?;
+        let exec = cfg.exec.ok_or_else(|| section_missing("exec"))?;
         let clock: Now = Arc::new(now);
         let origins: Arc<dyn Origins> = Arc::new(StoreOrigins::new(store, cfg.approval.clone()));
         let handlers = handlers::build(&exec, &clock, &origins);
@@ -295,12 +341,12 @@ impl Startup {
             .and_then(|types| {
                 Allowlist::new(types, &exec, handlers, clock).map_err(|e| malformed(e.to_string()))
             })?;
-        let tokens =
-            Tokens::read(&exec).map_err(|why| sandbox::Refusal::new("token_unavailable", why))?;
+        let (tokens, ontology) = read_secrets(&exec)?;
         Ok(Startup {
             approval: cfg.approval,
             allowlist,
             tokens,
+            ontology,
         })
     }
 }
@@ -370,6 +416,7 @@ fn run(
         approval: cfg,
         allowlist,
         tokens,
+        ontology,
     } = Startup::read(config, store)?;
     let max = MAX_ENVELOPE_BYTES as u64;
     let envelope = if envelope == "-" {
@@ -419,6 +466,9 @@ fn run(
         verdict.reason
     ));
     let recorded = tokens.record_stored(&executor, nonce);
+    // 보내는 동안 다음 승인이 저장소 잠금에 걸리지 않게 한다
+    drop(executor);
+    send_finished(ontology.as_ref(), &tokens, store, &[nonce]);
     Ok(match verdict.state {
         State::Succeeded if recorded => SUCCEEDED,
         State::Succeeded => NOT_RECORDED,
@@ -432,18 +482,23 @@ fn reconcile(config: &Path, store: &Path) -> Result<u8, sandbox::Refusal> {
         approval,
         allowlist,
         tokens,
+        ontology,
     } = Startup::read(config, store)?;
     let executor = open(store, approval, allowlist).map_err(store_refusal)?;
     let before = executor.unresolved().map_err(store_refusal)?;
     let outcome = executor.reconcile();
     // 도중에 실패해도 그 앞에서 확정된 건은 다시 확정되지 않으므로 기록을 먼저 쓴다
     let mut recorded = true;
+    let mut finished = Vec::new();
     for Row { nonce, .. } in &before {
         let row = executor.find(nonce).map_err(store_refusal)?;
         if row.is_some_and(|r| matches!(r.state, State::Succeeded | State::Failed)) {
             recorded &= tokens.record_stored(&executor, nonce);
+            finished.push(nonce.as_str());
         }
     }
+    drop(executor);
+    send_finished(ontology.as_ref(), &tokens, store, &finished);
     let left = outcome.map_err(store_refusal)?;
     for row in &left {
         log(&format!(
@@ -460,18 +515,48 @@ fn reconcile(config: &Path, store: &Path) -> Result<u8, sandbox::Refusal> {
     })
 }
 
+/// 방금 끝난 실행의 결과를 온톨로지에 보낸다. 실패는 표준 오류에만 남기고 `exec report`가 다시 보낸다.
+fn send_finished(ontology: Option<&Ontology>, tokens: &Tokens, store: &Path, nonces: &[&str]) {
+    let Some(ontology) = ontology else {
+        return;
+    };
+    if nonces.is_empty() {
+        return;
+    }
+    let sent = tokens.leaked().and_then(|leaked| {
+        report::send(ontology, store, |n| nonces.contains(&n), leaked, now)
+            .map_err(|e| e.to_string())
+    });
+    if let Err(why) = sent {
+        log(&format!("온톨로지에 결과를 보내지 못했습니다: {why}"));
+    }
+}
+
+/// 끝났지만 아직 보내지 않은 결과를 모두 보낸다. 실행하거나 되읽지 않는다.
+fn report(config: &Path, store: &Path) -> Result<u8, sandbox::Refusal> {
+    let exec = read_config(config)?
+        .exec
+        .ok_or_else(|| section_missing("exec"))?;
+    let (tokens, ontology) = read_secrets(&exec)?;
+    let ontology = ontology.ok_or_else(|| section_missing("exec.ontology"))?;
+    let leaked = tokens
+        .leaked()
+        .map_err(|why| sandbox::Refusal::new("token_unavailable", why))?;
+    let outcome = report::send(&ontology, store, |_| true, leaked, now).map_err(store_refusal)?;
+    Ok(if outcome == Outcome::default() {
+        SUCCEEDED
+    } else {
+        FAILED
+    })
+}
+
 /// 게이트웨이마다 만료된 차단을 지우고 기록 줄을 쓴다. 한 곳이 실패해도 나머지를 계속한다.
 /// 저장소와 토큰을 쓰지 않으므로 읽지 않는다. 그 파일이 틀려도 만료된 차단은 풀려야 한다.
 fn cleanup(config: &Path) -> Result<u8, sandbox::Refusal> {
     let block_ip = read_config(config)?
         .exec
         .and_then(|exec| exec.block_ip)
-        .ok_or_else(|| {
-            sandbox::Refusal::new(
-                "exec_config_missing",
-                "설정에 [exec.block_ip] 절이 없습니다",
-            )
-        })?;
+        .ok_or_else(|| section_missing("exec.block_ip"))?;
     let (mut cleaned, mut recorded) = (true, true);
     for gateway in &block_ip.gateways {
         let name = &gateway.name;
@@ -516,6 +601,8 @@ mod tests {
             "cleanup --config a --store b",
             "reconcile --store b --config a",
             "reconcile --config a",
+            "report --config a",
+            "report --store b --config a",
             "run --config a --store b",
             "run --config a --envelope c --store b",
             "run --config a --store b --envelope c --attachment",
