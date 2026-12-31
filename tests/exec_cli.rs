@@ -56,13 +56,32 @@ fn answer(github: &Mutex<GitHub>, request: &Request) -> ResponseTemplate {
     }
     let sent: Value = request.body_json().unwrap();
     let issue = json!({
-        "number": 12, "title": sent["title"], "body": sent["body"],
+        "number": 12, "node_id": "I_fake", "state": "open",
+        "title": sent["title"], "body": sent["body"],
         "user": { "login": "example-bot" }, "labels": [],
     });
     if github.post == 201 {
         github.issues.push(issue.clone());
     }
     ResponseTemplate::new(github.post).set_body_json(issue)
+}
+
+/// 만든 이슈 하나의 자리를 알려 주고, 읽거나 닫는 가짜 GitHub.
+fn answer_issue(github: &Mutex<GitHub>, request: &Request) -> ResponseTemplate {
+    let mut github = github.lock().unwrap();
+    let issue = github.issues.first_mut().unwrap();
+    if request.url.path() == "/graphql" {
+        let node = json!({ "number": 12, "repository": { "nameWithOwner": REPO } });
+        return ResponseTemplate::new(200).set_body_json(json!({ "data": { "node": node } }));
+    }
+    assert_eq!(request.url.path(), format!("/repos/{REPO}/issues/12"));
+    if request.method.as_str() == "PATCH" {
+        let sent: Value = request.body_json().unwrap();
+        issue["state"] = sent["state"].clone();
+        issue["state_reason"] = sent["state_reason"].clone();
+        issue["closed_by"] = json!({ "login": "example-bot" });
+    }
+    ResponseTemplate::new(200).set_body_json(issue)
 }
 
 /// 음소거를 받아 목록으로 돌려주는 가짜 Alertmanager.
@@ -140,6 +159,10 @@ impl Setup {
         let respond = move |request: &Request| answer_silence(&state, request);
         let silence = Mock::given(path_regex("^/api/v2/silence/")).respond_with(respond);
         runtime.block_on(server.register(silence));
+        let state = github.clone();
+        let respond = move |request: &Request| answer_issue(&state, request);
+        let issue = Mock::given(path_regex("^/graphql$|/issues/[0-9]+$")).respond_with(respond);
+        runtime.block_on(server.register(issue));
         let state = github.clone();
         let respond = move |request: &Request| answer(&state, request);
         runtime.block_on(server.register(Mock::given(any()).respond_with(respond)));
@@ -291,6 +314,15 @@ fn unmute_envelope(id: char, alert: &str, mute: &str) -> Vec<u8> {
     let action = json!({
         "action": "unmute_alert", "target": alert, "action_type_version": "096bbde2c5bc3eec",
         "params": { "alert": alert, "mute": mute }, "attachments": [],
+    });
+    approved(id, "test", action)
+}
+
+fn close_envelope(id: char) -> Vec<u8> {
+    let action = json!({
+        "action": "close_issue", "target": "issue:I_fake",
+        "action_type_version": "4f39ec8b744ccb03",
+        "params": { "issue": "issue:I_fake" }, "attachments": [],
     });
     approved(id, "test", action)
 }
@@ -844,6 +876,41 @@ fn unmute_reverts_only_stored_silence() {
     let want = "silence:0f5e8a1c-1b2d-4c3e-9f40-a1b2c3d4e5f6";
     assert_eq!(records(&output)[0]["bot.external_ref"], want);
     let output = run(unmute_envelope('e', "alert:1", "mute:prop-a"));
+    assert_eq!(code(&output), 1, "{output:?}");
+}
+
+#[test]
+fn close_reverts_only_stored_issue() {
+    let setup = Setup::new("close");
+    let config = setup.config() + &allow("close_issue", "4f39ec8b744ccb03", 1);
+    std::fs::write(setup.path("guard.toml"), config).unwrap();
+    let close = |id: char| {
+        std::fs::write(setup.path("envelope.json"), close_envelope(id)).unwrap();
+        setup.exec(RUN_MUTE)
+    };
+    // 자리와 작성자가 맞아도 이 저장소에 만든 기록이 없으면 닫지 않는다
+    let body = "x\n\n<!-- bot-guard proposal_id=prop-a -->";
+    let issue = json!({
+        "number": 12, "node_id": "I_fake", "state": "open", "title": "x", "body": body,
+        "user": { "login": "example-bot" }, "labels": [],
+    });
+    setup.github(|g| g.issues.push(issue));
+    let output = close('b');
+    assert_eq!(code(&output), 1, "{output:?}");
+    assert_eq!(records(&output)[0]["bot.category"], "check_failed");
+    setup.github(|g| {
+        assert_eq!(g.issues[0]["state"], "open");
+        g.issues.clear();
+    });
+
+    std::fs::write(setup.path("envelope.json"), envelope('a', "test")).unwrap();
+    assert_eq!(code(&setup.exec(RUN)), 0);
+    let output = close('c');
+    assert_eq!(code(&output), 0, "{output:?}");
+    let want = format!("{REPO}#12");
+    assert_eq!(records(&output)[0]["bot.external_ref"], want);
+    setup.github(|g| assert_eq!(g.issues[0]["state"], "closed"));
+    let output = close('d');
     assert_eq!(code(&output), 1, "{output:?}");
 }
 

@@ -31,8 +31,14 @@ pub(crate) struct Mock {
     dir: PathBuf,
 }
 
+/// GraphQL은 주소가 하나라 질의 이름을 붙여 `POST /graphql <이름>`으로 구별한다.
 fn line(request: &Request) -> String {
     let url = &request.url;
+    if url.path() == "/graphql" {
+        let body: Value = request.body_json().unwrap();
+        let operation = body["operationName"].as_str().unwrap();
+        return format!("{} /graphql {operation}", request.method);
+    }
     let query = url.query().map_or(String::new(), |q| format!("?{q}"));
     format!("{} {}{query}", request.method, url.path())
 }
@@ -150,6 +156,14 @@ impl Origins for KnownOrigins {
             return Err("origin_not_found");
         }
         Ok(found)
+    }
+
+    fn by_ref(&self, action: &str, external_ref: &str) -> Result<Origin, &'static str> {
+        let mut origins = self.0.iter();
+        origins
+            .find(|o| o.approval.action == action && o.external_ref == external_ref)
+            .cloned()
+            .ok_or("origin_not_found")
     }
 }
 

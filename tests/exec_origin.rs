@@ -30,6 +30,9 @@ fn only_succeeded_execution_is_origin() {
     assert_eq!(origin.external_ref, "ref-p-1");
     assert_eq!(origin.approval.proposal_id, "p-1");
     assert_eq!(code(&origins, "open_pr", "p-1"), "origin_not_found");
+    assert_eq!(origins.by_ref(ACTION, "ref-p-1"), Ok(origin));
+    let other = origins.by_ref(ACTION, "ref-p-2").unwrap_err();
+    assert_eq!(other, "origin_not_found");
     assert_eq!(code(&origins, ACTION, "p-2"), "origin_not_found");
 
     let mismatch = Observation::Mismatch {
@@ -61,6 +64,8 @@ fn stored_envelope_is_verified_again() {
     conn.execute_batch("UPDATE execution SET action = 'block_ip'")
         .unwrap();
     assert_eq!(code(&origins, "block_ip", "p-9"), "origin_unverifiable");
+    let by_ref = origins.by_ref("block_ip", "ref-p-1").unwrap_err();
+    assert_eq!(by_ref, "origin_unverifiable");
 
     let missing = StoreOrigins::new(&dir.0.join("none.db"), common::cfg(1));
     assert_eq!(code(&missing, ACTION, "p-1"), "origin_unreadable");

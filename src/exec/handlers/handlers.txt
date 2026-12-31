@@ -1,5 +1,7 @@
 block_ip
+close_issue
 create_issue
+dismiss_review_comment
 mute_alert
 open_pr
 promote_deploy

@@ -36,7 +36,7 @@ struct Label {
     name: String,
 }
 
-fn read(approval: &Approval) -> Result<Post<'_>, &'static str> {
+pub(super) fn read(approval: &Approval) -> Result<Post<'_>, &'static str> {
     if text(approval, "tracker") != "github" {
         return Err("tracker_unsupported");
     }

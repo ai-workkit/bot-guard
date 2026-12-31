@@ -349,6 +349,31 @@ pr_repos = ["example-org/both", "example-org/listed-only"]
     }
 }
 
+/// 되돌리기 다섯 개는 예시의 핸들러 설정만으로 허용 목록에 적을 수 있다.
+#[test]
+fn undo_actions_load() {
+    let undo = [
+        ("close_issue", "4f39ec8b744ccb03", 1),
+        ("dismiss_review_comment", "e2dcb7b972a77f8c", 1),
+        ("rollback_deploy", "253a0d6b2ac8e359", 2),
+        ("unblock_ip", "a85fe978a9feedc4", 1),
+        ("unmute_alert", "096bbde2c5bc3eec", 1),
+    ];
+    let mut toml = EXAMPLE.to_owned();
+    for (action, version, approvals) in undo {
+        toml += &format!(
+            "\n[[exec.allow]]\naction = \"{action}\"\nversion = \"{version}\"\n\
+             targets = [\"*\"]\napprovals = {approvals}\n"
+        );
+    }
+    let cfg = GuardConfig::from_toml_str(&toml).unwrap();
+    let exec = cfg.exec.unwrap();
+    let now: Now = Arc::new(|| NOW);
+    let origins: Arc<dyn Origins> = Arc::new(StoreOrigins::new("unused.db".as_ref(), cfg.approval));
+    let built = handlers::build(&exec, &now, &origins);
+    Allowlist::new(ActionTypes::pinned().unwrap(), &exec, built, now).unwrap();
+}
+
 #[test]
 fn example_config_loads() {
     let cfg = GuardConfig::from_toml_str(EXAMPLE).unwrap();
