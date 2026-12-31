@@ -66,3 +66,46 @@ fn stored_envelope_is_verified_again() {
     assert_eq!(code(&missing, ACTION, "p-1"), "origin_unreadable");
     assert!(!dir.0.join("none.db").exists());
 }
+
+/// 새것부터 돌려주고, 확인하지 못한 실행보다 오래된 것은 돌려주지 않는다.
+#[test]
+fn targets_are_newest_first() {
+    let dir = TempDir::new();
+    let fake = Fake::new(&dir.0);
+    let executor = fake.open();
+    let origins = StoreOrigins::new(&fake.db(), common::cfg(1));
+    let find = |target: &str| -> Result<Vec<String>, &str> {
+        let found = origins.by_target(ACTION, target)?;
+        Ok(found.into_iter().map(|o| o.approval.proposal_id).collect())
+    };
+    const TARGET: &str = "ai-workkit/bot-guard";
+    assert_eq!(find(TARGET), Err("origin_not_found"));
+    for (i, (proposal_id, nonce)) in [("p-1", 'c'), ("p-2", 'b'), ("p-3", 'a')]
+        .into_iter()
+        .enumerate()
+    {
+        let at = NOW + i64::try_from(i).unwrap();
+        fake.now.store(at, std::sync::atomic::Ordering::SeqCst);
+        executor.run(&envelope(proposal_id, nonce)).unwrap();
+    }
+    assert_eq!(find(TARGET).unwrap(), ["p-3", "p-2", "p-1"]);
+    assert_eq!(find("ai-workkit/other"), Err("origin_not_found"));
+
+    let conn = rusqlite::Connection::open(fake.db()).unwrap();
+    // 다른 대상의 실행처럼 열을 바꾸면 봉투와 어긋난다
+    let retarget = |to: &str| {
+        let sql = "UPDATE execution SET target = ?1 WHERE proposal_id = 'p-3'";
+        assert_eq!(conn.execute(sql, [to]).unwrap(), 1);
+    };
+    retarget("ai-workkit/other");
+    assert_eq!(find("ai-workkit/other"), Err("origin_unverifiable"));
+    retarget(TARGET);
+    let break_row = |id: &str| {
+        let sql = "UPDATE execution SET envelope = x'00' WHERE proposal_id = ?1";
+        assert_eq!(conn.execute(sql, [id]).unwrap(), 1);
+    };
+    break_row("p-2");
+    assert_eq!(find(TARGET).unwrap(), ["p-3"]);
+    break_row("p-3");
+    assert_eq!(find(TARGET), Err("origin_unverifiable"));
+}

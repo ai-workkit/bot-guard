@@ -27,10 +27,10 @@ pub(super) struct PromoteDeploy {
     pub(super) config: PromoteConfig,
 }
 
-/// 승인 문서와 설정만으로 정해지는 승격. 재시작 뒤에도 같은 값이 나온다.
-struct Promotion<'a> {
-    file: &'a PromoteFile,
-    digest: &'a str,
+/// 승인 문서와 설정만으로 정해지는 digest 변경. 재시작 뒤에도 같은 값이 나온다.
+pub(super) struct Change<'a> {
+    pub(super) file: &'a PromoteFile,
+    pub(super) digest: &'a str,
     marker: String,
 }
 
@@ -73,28 +73,38 @@ struct ChangedFile {
 }
 
 impl PromoteDeploy {
-    fn read<'a>(&'a self, approval: &'a Approval) -> Result<Promotion<'a>, &'static str> {
+    /// `env`는 바꿀 환경. 파라미터 이름이 액션마다 달라 값으로 받는다.
+    pub(super) fn change<'a>(
+        &'a self,
+        approval: &'a Approval,
+        env: &str,
+    ) -> Result<Change<'a>, &'static str> {
         let marker = commit_marker(proposal_id(approval)?);
         let digest = text(approval, "image_digest");
         if digest.len() != DIGEST_LEN || !is_lower_hex(digest) {
             return Err("digest_format");
-        }
-        let to_env = text(approval, "to_env");
-        if text(approval, "from_env") == to_env {
-            return Err("same_env");
         }
         let service = text(approval, "service");
         let file = self
             .config
             .files
             .iter()
-            .find(|f| f.service == service && f.env == to_env)
+            .find(|f| f.service == service && f.env == env)
             .ok_or("service_not_listed")?;
-        Ok(Promotion {
+        Ok(Change {
             file,
             digest,
             marker,
         })
+    }
+
+    fn read<'a>(&'a self, approval: &'a Approval) -> Result<Change<'a>, &'static str> {
+        let to_env = text(approval, "to_env");
+        let change = self.change(approval, to_env)?;
+        if text(approval, "from_env") == to_env {
+            return Err("same_env");
+        }
+        Ok(change)
     }
 
     /// 배포 노트의 해시. 노트는 커밋에 옮기지 않는다.
@@ -116,53 +126,58 @@ impl PromoteDeploy {
         Ok(())
     }
 
-    /// 승인한 커밋의 파일에서 digest만 바꾼 전체 내용.
-    fn promoted(&self, approval: &Approval, promotion: &Promotion) -> Result<String, String> {
-        let PromoteFile {
-            path, line_prefix, ..
-        } = promotion.file;
-        let bytes = self
-            .github
-            .file(&self.config.repo, path, &approval.bound_sha)?;
+    /// `commit`의 파일 전체 내용과 그 안에서 digest가 있는 자리.
+    pub(super) fn config_at(
+        &self,
+        file: &PromoteFile,
+        commit: &str,
+    ) -> Result<(String, Range<usize>), String> {
+        let bytes = self.github.file(&self.config.repo, &file.path, commit)?;
         if bytes.len() > MAX_FILE_BYTES {
             return Err("config_file".into());
         }
-        let mut content = String::from_utf8(bytes).map_err(|_| "config_file")?;
-        let range = digest_range(&content, line_prefix).ok_or("config_line")?;
-        if content[range.clone()] == *promotion.digest {
+        let content = String::from_utf8(bytes).map_err(|_| "config_file")?;
+        let range = digest_range(&content, &file.line_prefix).ok_or("config_line")?;
+        Ok((content, range))
+    }
+
+    /// 승인한 커밋의 파일에서 digest만 바꾼 전체 내용.
+    fn changed(&self, approval: &Approval, change: &Change) -> Result<String, String> {
+        let (mut content, range) = self.config_at(change.file, &approval.bound_sha)?;
+        if content[range.clone()] == *change.digest {
             return Err("already_current".into());
         }
-        content.replace_range(range, promotion.digest);
+        content.replace_range(range, change.digest);
         Ok(content)
     }
 
-    fn check_all(&self, approval: &Approval, attachments: &Attachments) -> Result<(), String> {
-        let promotion = self.read(approval)?;
-        Self::notes(approval, attachments)?;
+    /// 승인한 커밋이 아직 head이고 거기서 `change`를 할 수 있는지.
+    pub(super) fn check_change(&self, approval: &Approval, change: &Change) -> Result<(), String> {
         self.check_head(approval)?;
         let tree = self.github.tree(&self.config.repo, &approval.bound_sha)?;
         // 목록이 잘려 경로가 없어도 거부한다
-        let entry = tree.tree.iter().find(|e| e.path == promotion.file.path);
+        let entry = tree.tree.iter().find(|e| e.path == change.file.path);
         if !entry.is_some_and(|e| e.is_plain_file()) {
             return Err("config_file".into());
         }
-        self.promoted(approval, &promotion)?;
+        self.changed(approval, change)?;
         Ok(())
     }
 
-    /// 브랜치가 아직 가리키지 않는 승격 커밋.
-    fn commit(&self, approval: &Approval, attachments: &Attachments) -> Result<Sha, String> {
-        let promotion = self.read(approval)?;
-        let notes = Self::notes(approval, attachments)?;
+    /// `change`를 담았고 브랜치가 아직 가리키지 않는 커밋. `title`은 하는 일, `trailer`는 표식 다음 줄이다.
+    pub(super) fn commit_change(
+        &self,
+        approval: &Approval,
+        change: &Change,
+        title: &str,
+        trailer: &str,
+    ) -> Result<Sha, String> {
         self.check_head(approval)?;
-        let content = self.promoted(approval, &promotion)?;
+        let content = self.changed(approval, change)?;
         let PromoteFile {
             service, env, path, ..
-        } = promotion.file;
-        let message = format!(
-            "{service} {env} 이미지 승격\n\n{}\nRelease-Notes-SHA256: {notes}",
-            promotion.marker
-        );
+        } = change.file;
+        let message = format!("{service} {env} {title}\n\n{}\n{trailer}", change.marker);
         let commit = self.github.commit(
             &self.config.repo,
             &approval.bound_sha,
@@ -172,11 +187,33 @@ impl PromoteDeploy {
         Ok(commit)
     }
 
-    fn observe(&self, approval: &Approval) -> Result<Observation, String> {
-        let promotion = self.read(approval)?;
+    /// 브랜치를 새 커밋으로 옮긴다. 그사이 다른 커밋이 올라갔으면 GitHub가 거부한다.
+    pub(super) fn publish(&self, commit: &Sha) -> Result<(), ExecuteError> {
+        let PromoteConfig { repo, branch, .. } = &self.config;
+        self.github.fast_forward(repo, branch, commit)?;
+        Ok(())
+    }
+
+    fn commit(&self, approval: &Approval, attachments: &Attachments) -> Result<Sha, String> {
+        let change = self.read(approval)?;
+        let notes = Self::notes(approval, attachments)?;
+        let trailer = format!("Release-Notes-SHA256: {notes}");
+        self.commit_change(approval, &change, "이미지 승격", &trailer)
+    }
+
+    /// 이 승격의 커밋이 승인한 그대로 브랜치에 있는지.
+    pub(super) fn observe(&self, approval: &Approval) -> Result<Observation, String> {
+        self.observe_change(approval, &self.read(approval)?)
+    }
+
+    pub(super) fn observe_change(
+        &self,
+        approval: &Approval,
+        change: &Change,
+    ) -> Result<Observation, String> {
         let PromoteFile {
             path, line_prefix, ..
-        } = promotion.file;
+        } = change.file;
         let PromoteConfig { repo, branch, .. } = &self.config;
         let since = Timestamp::from_second(approval.approved_at.saturating_sub(CLOCK_MARGIN_SECS))
             .map_err(|_| "approved_at_range")?;
@@ -188,7 +225,7 @@ impl PromoteDeploy {
         ))?;
         let found: Vec<&ListedCommit> = commits
             .iter()
-            .filter(|c| c.commit.message.lines().any(|l| l == promotion.marker))
+            .filter(|c| c.commit.message.lines().any(|l| l == change.marker))
             .collect();
         // 새 커밋이 앞에 온다. 겹쳤을 때도 먼저 들어간 커밋을 가리킨다
         let Some(commit) = found.last() else {
@@ -226,7 +263,7 @@ impl PromoteDeploy {
         }
         let content = String::from_utf8(self.github.file(repo, path, sha)?).unwrap_or_default();
         let value = digest_range(&content, line_prefix).map(|range| &content[range]);
-        if value != Some(promotion.digest) {
+        if value != Some(change.digest) {
             return differs("value");
         }
         Ok(Observation::Applied { external_ref })
@@ -235,16 +272,16 @@ impl PromoteDeploy {
 
 impl Handler for PromoteDeploy {
     fn check(&self, approval: &Approval, attachments: &Attachments) -> Result<(), String> {
-        self.check_all(approval, attachments)
+        let change = self.read(approval)?;
+        Self::notes(approval, attachments)?;
+        self.check_change(approval, &change)
     }
 
     fn execute(&self, approval: &Approval, attachments: &Attachments) -> Result<(), ExecuteError> {
         let commit = self
             .commit(approval, attachments)
             .map_err(ExecuteError::NotApplied)?;
-        let PromoteConfig { repo, branch, .. } = &self.config;
-        self.github.fast_forward(repo, branch, &commit)?;
-        Ok(())
+        self.publish(&commit)
     }
 
     fn readback(&self, approval: &Approval) -> Observation {

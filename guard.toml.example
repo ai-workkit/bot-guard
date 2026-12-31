@@ -47,7 +47,7 @@ never_block = ["203.0.113.0/24"]
 start = 2026-12-31T00:00:00Z
 end = 2027-01-02T00:00:00Z
 
-# GitHub 핸들러(create_issue, open_pr, promote_deploy). login은 토큰의 계정
+# GitHub 핸들러(create_issue, open_pr, promote_deploy, rollback_deploy). login은 토큰의 계정
 [exec.github]
 base_url = "https://api.github.com"
 login = "example-bot"
@@ -59,7 +59,7 @@ repo = "example-org/example-repo"
 base = "main"
 paths = ["docs/", "README.md"]
 
-# 승격 핸들러(promote_deploy)가 커밋하는 설정 저장소와 고칠 수 있는 줄.
+# 승격과 되돌리기 핸들러(promote_deploy, rollback_deploy)가 커밋하는 설정 저장소와 고칠 수 있는 줄.
 # 고치는 줄은 line_prefix 뒤에 소문자 16진 64자만 있는 줄
 [exec.promote]
 repo = "example-org/example-config"

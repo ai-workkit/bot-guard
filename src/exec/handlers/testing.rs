@@ -131,7 +131,7 @@ impl Drop for Mock {
     }
 }
 
-/// 메모리에 둔 원래 실행. 성공한 건만 넣는다.
+/// 메모리에 둔 원래 실행. 성공한 건만 새것부터 넣는다.
 pub(crate) struct KnownOrigins(Vec<Origin>);
 
 impl Origins for KnownOrigins {
@@ -141,6 +141,15 @@ impl Origins for KnownOrigins {
             .find(|o| o.approval.action == action && o.approval.proposal_id == proposal_id)
             .cloned()
             .ok_or("origin_not_found")
+    }
+
+    fn by_target(&self, action: &str, target: &str) -> Result<Vec<Origin>, &'static str> {
+        let same = |o: &&Origin| o.approval.action == action && o.approval.target == target;
+        let found: Vec<Origin> = self.0.iter().filter(same).cloned().collect();
+        if found.is_empty() {
+            return Err("origin_not_found");
+        }
+        Ok(found)
     }
 }
 

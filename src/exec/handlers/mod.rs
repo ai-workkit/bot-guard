@@ -6,6 +6,7 @@ pub(crate) mod github;
 mod mute_alert;
 mod open_pr;
 mod promote_deploy;
+mod rollback_deploy;
 #[cfg(test)]
 pub(super) mod testing;
 mod unblock_ip;
@@ -22,6 +23,7 @@ use github::GitHub;
 use mute_alert::MuteAlert;
 use open_pr::OpenPr;
 use promote_deploy::PromoteDeploy;
+use rollback_deploy::RollbackDeploy;
 use unblock_ip::UnblockIp;
 use unmute_alert::UnmuteAlert;
 
@@ -32,6 +34,7 @@ pub const NAMES: &[&str] = &[
     "mute_alert",
     "open_pr",
     "promote_deploy",
+    "rollback_deploy",
     "unblock_ip",
     "unmute_alert",
 ];
@@ -62,13 +65,16 @@ pub fn build(
             }),
         ));
         if let Some(promote) = &cfg.promote {
-            handlers.push((
-                "promote_deploy",
-                Box::new(PromoteDeploy {
-                    github: GitHub::new(github),
-                    config: promote.clone(),
-                }),
-            ));
+            let deploy = || PromoteDeploy {
+                github: GitHub::new(github),
+                config: promote.clone(),
+            };
+            handlers.push(("promote_deploy", Box::new(deploy())));
+            let handler = RollbackDeploy {
+                deploy: deploy(),
+                origins: origins.clone(),
+            };
+            handlers.push(("rollback_deploy", Box::new(handler)));
         }
     }
     if let Some(block_ip) = &cfg.block_ip {
@@ -170,6 +176,7 @@ mod tests {
                 "create_issue",
                 "open_pr",
                 "promote_deploy",
+                "rollback_deploy",
                 "unblock_ip"
             ]
         );
