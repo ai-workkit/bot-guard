@@ -212,7 +212,11 @@ impl Setup {
             assert!(config.contains(from), "{from}");
             config = config.replace(from, &to);
         }
-        config
+        // 온톨로지는 쓰는 테스트만 더한다(connect_ontology)
+        let ontology = "[exec.ontology]\nbase_url = \"https://ontology.example.com\"\n\
+                        key_file = \"/run/bot-guard/ontology-key\"\n";
+        assert!(config.contains(ontology));
+        config.replace(ontology, "")
     }
 
     fn github(&self, change: impl FnOnce(&mut GitHub)) {

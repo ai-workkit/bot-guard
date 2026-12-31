@@ -1,5 +1,6 @@
 //! 끝난 실행의 결과를 온톨로지의 제안 기록에 보낸다. 계약은 `docs/design/v0.1-executor.md`의 「실행 결과 보내기」 절.
 //! 원본은 실행 저장소이고 여기서는 읽기만 한다. 어디까지 보냈는지는 옆의 `<DB 경로>.sent`에 적는다.
+//! 리뷰 철회가 대조할 게시기의 기록도 이 클라이언트로 읽는다.
 
 use std::collections::BTreeSet;
 use std::fs::OpenOptions;
@@ -9,14 +10,18 @@ use std::time::Duration;
 
 use rusqlite::{Connection, params};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::json;
+use ureq::AsSendBody;
 use ureq::http::Request;
 
 use super::cli::log;
 use super::http::{Failure, USER_AGENT, agent, encode};
 use super::store::{self, Finished, Row, StoreError};
 use crate::approval;
+use crate::config::OntologyConfig;
 use crate::reqauth;
+use crate::token::Token;
 
 const CALLER: &str = "guard";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
@@ -68,6 +73,12 @@ struct Problem {
     code: String,
 }
 
+/// 오류 응답의 코드.
+fn code(body: &[u8]) -> Option<String> {
+    let problem = serde_json::from_slice::<Problem>(body).ok()?;
+    Some(problem.code)
+}
+
 impl Ontology {
     /// `base_url`은 설정을 읽을 때 `is_base_url`로 확인한 값이다.
     pub(super) fn new(base_url: &str, key: [u8; 32]) -> Ontology {
@@ -78,29 +89,66 @@ impl Ontology {
         }
     }
 
-    /// 결과 하나를 한 번 보낸다. Err이면 다시 보내야 한다.
-    fn record(&self, proposal_id: &str, body: &str, now: i64) -> Result<Answer, String> {
-        let uri = format!("/v1/proposals/{}/executions", encode(proposal_id));
+    /// 키 파일을 읽어 만든다.
+    pub(super) fn open(cfg: &OntologyConfig) -> Result<Ontology, &'static str> {
+        let key = Token::read(&cfg.key_file)?.key();
+        Ok(Ontology::new(
+            &cfg.base_url,
+            key.ok_or("키 형식이 아닙니다")?,
+        ))
+    }
+
+    /// 서명한 요청 하나. `signed`는 `body`의 바이트다.
+    fn call(
+        &self,
+        method: &str,
+        uri: &str,
+        signed: &[u8],
+        body: impl AsSendBody,
+        now: i64,
+    ) -> Result<(u16, Result<Vec<u8>, ureq::Error>), Failure> {
         let mut request = Request::builder()
-            .method("POST")
+            .method(method)
             .uri(format!("{}{uri}", self.base_url))
             .header("Content-Type", "application/json")
             .header("Accept-Encoding", "identity")
             .header("User-Agent", USER_AGENT);
-        for (name, value) in reqauth::headers(&self.key, CALLER, now, "POST", &uri, body.as_bytes())
-        {
+        for (name, value) in reqauth::headers(&self.key, CALLER, now, method, uri, signed) {
             request = request.header(name, value);
         }
-        let request = request
-            .body(body)
-            .map_err(|_| String::from(Failure::Transport))?;
-        let mut response = self.agent.run(request).map_err(Failure::from)?;
+        let request = request.body(body).map_err(|_| Failure::Transport)?;
+        let mut response = self.agent.run(request)?;
         let status = response.status().as_u16();
         let answer = response
             .body_mut()
             .with_config()
             .limit(MAX_ANSWER_BYTES)
             .read_to_vec();
+        Ok((status, answer))
+    }
+
+    /// 게시기가 남긴 리뷰의 기록. 기록이 없다고 온톨로지가 답했으면 None.
+    /// `review_id`는 숫자뿐이라 주소에 그대로 넣는다.
+    pub(super) fn review<T: DeserializeOwned>(
+        &self,
+        review_id: &str,
+        now: i64,
+    ) -> Result<Option<T>, Failure> {
+        let uri = format!("/v1/reviews/{review_id}");
+        let (status, answer) = self.call("GET", &uri, b"", (), now)?;
+        let answer = answer?;
+        match status {
+            200 => serde_json::from_slice(&answer).map_err(|_| Failure::Malformed),
+            // 상태만 보면 이 API가 없는 온톨로지나 프록시의 404를 기록이 없다는 답으로 읽는다
+            404 if code(&answer).as_deref() == Some("unknown_review") => Ok(None),
+            _ => Err(Failure::Status(status)),
+        }
+    }
+
+    /// 결과 하나를 한 번 보낸다. Err이면 다시 보내야 한다.
+    fn record(&self, proposal_id: &str, body: &str, now: i64) -> Result<Answer, String> {
+        let uri = format!("/v1/proposals/{}/executions", encode(proposal_id));
+        let (status, answer) = self.call("POST", &uri, body.as_bytes(), body, now)?;
         if status == 200 {
             let answer = answer.map_err(Failure::from)?;
             return match serde_json::from_slice::<Recorded>(&answer) {
@@ -109,10 +157,7 @@ impl Ontology {
             };
         }
         // 본문을 읽지 못한 오류 응답은 상태만으로 다시 보낼 것으로 본다
-        let code = answer
-            .ok()
-            .and_then(|body| serde_json::from_slice::<Problem>(&body).ok())
-            .map(|problem| problem.code);
+        let code = answer.ok().and_then(|body| code(&body));
         REFUSALS
             .iter()
             .find(|(s, c)| *s == status && code.as_deref() == Some(c))

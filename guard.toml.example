@@ -85,10 +85,11 @@ readback_interval_ms = 500
 name = "edge-1"
 file = "/var/lib/bot-guard/edge-1-blocklist.json"
 
-# 끝난 실행의 결과를 온톨로지의 제안 기록에 보냄. 없으면 보내지 않음. key_file은 호출자 guard의 요청 서명 키(16진 64자)
-# [exec.ontology]
-# base_url = "https://ontology.example.com"
-# key_file = "/run/bot-guard/ontology-key"
+# 끝난 실행의 결과를 온톨로지의 제안 기록에 보냄. 없으면 보내지 않음. key_file은 호출자 guard의 요청 서명 키(16진 64자).
+# 리뷰 철회 핸들러(dismiss_review_comment)가 게시기의 실행 기록을 읽는 곳이기도 해서 없으면 그 핸들러를 만들지 않음
+[exec.ontology]
+base_url = "https://ontology.example.com"
+key_file = "/run/bot-guard/ontology-key"
 
 # 음소거 핸들러(mute_alert). auth = "none"은 http://127.0.0.1:<포트>일 때만
 [exec.alertmanager]

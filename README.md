@@ -77,7 +77,7 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 
 | 프로세스 | 모델 | 갖는 토큰 | 들어오는 신뢰할 수 없는 입력 |
 |---|---|---|---|
-| 실행기 `bot-guard exec` | 없음 | 저장소·권한을 좁힌 변경 토큰, bot-approval 공개 키, 온톨로지 요청 서명 키(호출자 `guard`. 실행 결과를 보낼 때만 씀) | 승인 문서(서명 검증 전까지 신뢰하지 않음), 핸들러 인자, 온톨로지의 응답(결과를 다시 보낼지만 정함) |
+| 실행기 `bot-guard exec` | 없음 | 저장소·권한을 좁힌 변경 토큰, bot-approval 공개 키, 온톨로지 요청 서명 키(호출자 `guard`. 실행 결과를 보내고 게시기의 실행 기록을 읽을 때만 씀) | 승인 문서(서명 검증 전까지 신뢰하지 않음), 핸들러 인자, 온톨로지의 응답(결과를 다시 보낼지와, 승인된 리뷰 숨기기를 거부할지만 정함) |
 | 샌드박스 런처 `bot-guard run` | 없음 | 없음. 자식 프로세스에 토큰 환경 변수를 넘기지 않음 | 정책 파일 |
 | 샌드박스 안 에이전트 | 있음 | 모델 자격 증명만 | 웹 페이지, 메신저 메시지, PR 내용 |
 | 도구 프록시 `bot-guard proxy` | 없음 | 읽기 전용 토큰 | 에이전트의 도구 요청 |
@@ -688,7 +688,7 @@ file = "/var/lib/bot-guard/edge-1-blocklist.json"
 
 ### 되돌리기 핸들러
 
-이 실행기가 성공시킨 실행의 결과만 되돌린다. `dismiss_review_comment`만 게시기가 올린 리뷰를 숨긴다. 계약은 `docs/design/v0.1-executor.md`의 #99 절.
+이 실행기가 성공시킨 실행의 결과만 되돌린다. `dismiss_review_comment`만 게시기가 성공시킨 실행의 리뷰를 숨긴다. 계약은 `docs/design/v0.1-executor.md`의 #99 절.
 
 | 액션 | 되돌리는 실행 | 가리키는 파라미터 | 하는 일 | 설정 |
 |---|---|---|---|---|
@@ -696,20 +696,21 @@ file = "/var/lib/bot-guard/edge-1-blocklist.json"
 | `unmute_alert` | `mute_alert` | `mute` = `mute:<proposal_id>` | 그 음소거를 만료시킴 | `exec.alertmanager` |
 | `rollback_deploy` | `promote_deploy` | `service`, `env`와 지금 설정에 있는 digest | digest 한 줄을 그 승격 바로 앞의 값으로 바꾼 커밋을 올림 | `exec.promote` |
 | `close_issue` | `create_issue` | `issue` = `issue:<GitHub node ID>` | 이슈를 `not_planned`로 닫음 | `exec.github` |
-| `dismiss_review_comment` | 게시기의 리뷰 | `pr` = `pr:<저장소 node ID>#<번호>`, `review_id` | 리뷰 본문과 줄 댓글을 `OUTDATED`로 숨김 | `exec.dismiss_review` |
+| `dismiss_review_comment` | 게시기의 리뷰 | `pr` = `pr:<저장소 node ID>#<번호>`, `review_id` | 리뷰 본문과 줄 댓글을 `OUTDATED`로 숨김 | `exec.dismiss_review`, `exec.ontology` |
 
 ```toml
 [exec.dismiss_review]
 login = "example-publisher[bot]"
 ```
 
-`dismiss_review.login`은 리뷰를 올린 게시기의 계정. `github.login`과 같은 형식이고 대소문자까지 비교한다. 이 절이 없으면 리뷰 철회 핸들러를 만들지 않는다.
+`dismiss_review.login`은 리뷰를 올린 게시기의 계정. `github.login`과 같은 형식이고 대소문자까지 비교한다. 이 절이나 `[exec.ontology]`가 없으면 리뷰 철회 핸들러를 만들지 않는다.
 
 - `dismiss_review_comment`를 뺀 넷은 원래 실행을 `--store`의 저장소에서 찾음. `succeeded`인 행만 쓰고, 저장한 봉투를 실행한 시각으로 다시 검증함. 저장소를 새로 만들었거나 다른 실행기가 실행한 건은 되돌리지 못함
 - 바꾸기 직전에 대상을 다시 읽어 원래 실행이 넣은 그대로인지 봄. 사람이 고쳤거나 이미 끝났으면 거부함. 거부는 승인을 소모함(`check_failed`)
 - `rollback_deploy`는 설정 파일에 지금 있는 digest를 올린 가장 최근 승격을 원래 실행으로 봄. 승인한 digest가 그 승격 바로 앞의 값이 아니면 거부함. 커밋을 지우거나 브랜치를 뒤로 돌리지 않고 새 커밋을 얹음. 한 번 되돌린 상태에서 더 앞의 digest로 가려면 `promote_deploy`를 씀
 - `close_issue`는 작성자가 `exec.github.login`이고 본문이 원래 제안의 표식으로 끝나는 열린 이슈만 닫음. 원래 승인의 `container`는 GitHub에 저장된 표기여야 찾음. `issue:<숫자>`는 Jira 이슈라 `tracker_unsupported`로 거부함
-- `dismiss_review_comment`는 게시기의 실행 기록을 이 저장소에서 볼 수 없어, 서명 전에 `review_of_pr` 규칙을 거친 정의 `e2dcb7b972a77f8c`만 받고 리뷰가 그 PR에 있는지와 작성자를 GitHub에서 확인함. 옛 정의 `1eaf00b1826a0550`은 `version_unsupported`
+- `dismiss_review_comment`의 원래 실행은 게시기의 것이라 숨기기 직전에 온톨로지의 `GET /v1/reviews/<review_id>`에서 읽음. 게시기의 성공한 `post_review_comment`가 남긴 `external_ref`가 `review_id`와 같고 그 대상이 `pr`일 때만 숨김. 읽지 못하면 거부함. 리뷰가 그 PR에 있는지와 작성자는 GitHub에서도 확인함
+- `dismiss_review_comment`는 서명 전에 `review_of_pr` 규칙을 거친 정의 `e2dcb7b972a77f8c`만 받음. 옛 정의 `1eaf00b1826a0550`은 `version_unsupported`
 - 게시기의 리뷰는 의견(`COMMENTED`)이라 GitHub의 리뷰 철회(dismissal)로 지울 수 없어 숨김. 숨긴 글은 펼쳐 볼 수 있음. 일부만 숨겨지면 실패로 기록하고, 새 승인으로 나머지를 숨길 수 있음
 - `close_issue`와 `dismiss_review_comment`는 GitHub GraphQL(`<base_url>/graphql`)도 부름
 - `rollback_deploy`를 뺀 넷은 대상에 새 표식을 남기지 않음. 되읽기는 원래 대상의 상태로 판정하므로, 확인과 호출 사이에 다른 사람이 같은 대상을 풀어도 성공으로 기록함. `close_issue`는 닫은 계정까지 비교함
@@ -719,10 +720,10 @@ login = "example-publisher[bot]"
 | 거부 코드 | 경우 |
 |---|---|
 | `ip_block_format`, `mute_format` | 파라미터가 위 형식이 아님 |
-| `origin_not_found` | 성공한 원래 실행이 저장소에 없음 |
+| `origin_not_found` | 성공한 원래 실행이 저장소에 없음. 리뷰는 온톨로지에 게시기의 성공한 기록이 없음 |
 | `origin_unverifiable` | 저장한 봉투를 검증하지 못하거나 저장소의 열과 다름 |
-| `origin_unreadable` | 저장소를 읽지 못함 |
-| `origin_ref` | 저장한 `external_ref`가 비었거나 원래 승인이 가리키는 자리와 다름 |
+| `origin_unreadable` | 저장소를 읽지 못함. 리뷰는 온톨로지에서 기록을 읽지 못함(무응답, 이 API가 없음, 형식 오류, 키 파일) |
+| `origin_ref` | 저장한 `external_ref`가 비었거나 원래 승인이 가리키는 자리와 다름. 리뷰는 기록의 리뷰, PR, 액션 가운데 하나가 승인과 다름 |
 | `other_alert` | `mute`가 `alert`에 건 음소거가 아님 |
 | `not_blocked`, `block_changed`, `block_ended` | 목록에 항목이 없음, 대역이나 만료 시각이 다름, 만료됨 |
 | `mute_changed`, `mute_ended` | 만든 이, 표식, 매처, 끝 시각 가운데 하나가 다름, 이미 만료됨 |
@@ -932,7 +933,7 @@ cargo deny --locked check
 - 차단 해제와 음소거 해제는 임시 폴더의 목록 파일과 mock 서버로 확인했다. `bot-guard exec run`으로 차단과 음소거를 실행하고 이어서 푸는 것까지 돌렸다. 실제 Alertmanager에서 만료시킨 음소거의 `endsAt`이 어떤 값으로 돌아오는지, `settle_secs`(60초)가 맞는지는 확인하지 못했다
 - 배포 되돌리기는 mock 서버로 확인했다. 실제 설정 저장소에 커밋을 올리지 않았고, 배포 도구가 되돌린 digest를 반영했는지는 보지 않는다
 - 이슈 닫기와 리뷰 철회는 mock 서버로 확인했다. GraphQL 질의는 GitHub의 공개 스키마로 문법과 필드만 검사했다. 실제 GitHub에서 실행기의 토큰으로 게시기의 리뷰를 숨길 수 있는지는 확인하지 못했다
-- `ontology`에는 게시기의 실행 기록이 아직 들어가지 않아 `review_of_pr`이 모든 제안을 거부한다. 그 기록이 들어가기 전에는 리뷰 철회 승인이 만들어지지 않는다
+- 리뷰 철회가 대조하는 `GET /v1/reviews/<review_id>`는 `ontology`에 아직 없어 mock 서버로만 확인했다. 생기기 전에는 리뷰 철회가 모두 `origin_unreadable`로 거부된다
 - 허용 목록은 시험용 핸들러로 확인했다
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다
