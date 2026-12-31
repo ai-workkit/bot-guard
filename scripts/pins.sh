@@ -34,6 +34,12 @@ done < defs/ontology-commits.txt
 jq -se 'if length == 0 then error("정의가 없음") else unique_by([.id, .version]) end' "$work/lines" > "$work/actions.json"
 emit "$work/actions.json" defs/actions.json
 
+# 규칙 벡터는 정의와 따로 고정한다. 정의의 커밋은 여럿이고 벡터는 하나다.
+commit=$(cat testdata/rules/commit.txt)
+on_main ontology "$commit"
+git -C "$work/ontology" show "$commit:testdata/rules/vectors.json" > "$work/vectors.json"
+emit "$work/vectors.json" testdata/rules/vectors.json
+
 git clone -q --bare --single-branch --branch main https://github.com/ai-workkit/bot-record "$work/bot-record"
 commit=$(cat testdata/bot-record/commit.txt)
 on_main bot-record "$commit"

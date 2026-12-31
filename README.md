@@ -49,9 +49,10 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 | `src/config.rs` | `guard.toml`의 `[approval]` 절(공개 키, 승인자 수, 유효 기간)과 `[exec]` 절(허용 목록, GitHub·Alertmanager·승격·IP 차단 핸들러, 온톨로지 주소와 키) | 있음 |
 | `src/actions/` | 고정한 `ontology` 액션 정의 해석, 파라미터 검사, `execute` 단계 규칙, CIDR | 있음 |
 | `defs/` | 고정한 `ontology` 커밋과 거기서 만든 `actions.json` | 있음 |
-| `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
+| `scripts/pins.sh` | `defs/actions.json`, `testdata/rules/vectors.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
 | `testdata/bot-record/` | 고정한 `bot-record` 커밋과 그 스키마의 속성 이름 | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
+| `testdata/rules/` | `ontology`와 공유하는 규칙 벡터의 사본과 옮겨 온 커밋. `tests/rule_vectors.rs`가 `execute` 단계 규칙 다섯의 판정을 견줌 | 있음 |
 | `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), 되돌릴 원래 실행 찾기(`origin.rs`), 차단 목록 파일(`blocklist.rs`), 온톨로지에 결과 보내기(`report.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
 | `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`), IP 차단(`block_ip.rs`), 차단 해제(`unblock_ip.rs`), 음소거 해제(`unmute_alert.rs`), 배포 되돌리기(`rollback_deploy.rs`), 이슈 닫기(`close_issue.rs`), 리뷰 철회(`dismiss_review_comment.rs`). 이름 목록은 `handlers.txt` | 있음 |
@@ -756,6 +757,7 @@ login = "example-publisher[bot]"
 - `defs/ontology-commits.txt`에 `ontology` main의 커밋을 한 줄에 하나 적고 `sh scripts/pins.sh`로 `defs/actions.json`을 만듦. 손으로 고치지 않음
 - `yq`(mikefarah 4)와 `jq` 1.7 이상, 네트워크가 필요함. 토큰은 필요 없음
 - CI의 ubuntu 작업이 `sh scripts/pins.sh --check`로 저장소의 파일과 다시 만든 파일을 견줌
+- 규칙 벡터는 `testdata/rules/commit.txt`의 커밋 하나에서 `testdata/rules/vectors.json`으로 옮김. `ontology`의 벡터가 바뀌면 커밋을 바꾸고 스크립트를 다시 돌림. `ontology`에 새 규칙이 생기면 `tests/rule_vectors.rs`의 목록에 넣을 때까지 테스트가 실패함
 - 정의가 바뀌면 커밋을 더함. 앞 커밋은 그 버전으로 나간 승인이 모두 만료되고 `unknown` 행이 없어진 뒤에 지움. 먼저 지우면 저장한 봉투를 검증하지 못해 `envelope_unverifiable`로 남음
 
 ## 승인 1회 실행
@@ -937,7 +939,7 @@ cargo deny --locked check
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다
 - 온톨로지에 결과를 보내는 것은 mock 서버와, `ontology` 14c9d3e의 처리기를 Postgres 18에 붙여 띄운 127.0.0.1의 서버로 확인했다. 뒤쪽은 `bot-guard exec run`으로 `block_ip`의 성공과 실패를 보내고, 다시 보낸 결과가 하나로 남는 것, 이미 거절된 제안과 없는 제안의 거부를 봤다. 배포한 온톨로지와 `report`의 주기 실행은 확인하지 못했다
-- 규칙 판정이 `ontology`의 Go 구현과 같은지는 확인하지 못했다. 공용 벡터가 아직 없다(`ontology#31`, `ontology#32`). 특수 대역 표와 금지 시간대의 모양은 이 저장소의 설계 문서에서 정한 값이다
+- `execute` 단계 규칙 다섯의 판정이 `ontology`의 Go 구현과 같은 것을 공용 벡터로 확인했다. 초 아래가 있는 금지 시간대는 판정이 다르다. 이 저장소는 금지 시간을 초 단위로 넓혀 거부하고 `ontology`는 통과시킨다. 초 단위로 적으면 같다. 어느 쪽으로 맞출지는 정하지 않았다(`ontology#32`)
 - 공통 기록은 시험용 핸들러로 만든 27줄을 `bot-record` 8c893a0의 `botrecord-emit`에 넣어 형식 검사를 통과하는 것을 확인했다. 받는 서버가 없는 상태였다. 실제 Collector와 Langfuse까지 보낸 결과, 일일 대사와 맞는지는 확인하지 못했다. 기록을 보내는 쪽은 아직 연결하지 않았다
 - `bot-approval`이 `bind_sha: none`인 액션의 `bound_sha`를 비우는지는 확인하지 못했다. 비우지 않으면 `bound_sha_unexpected`로 거부된다
 - 자기 승인은 확인하지 못한다. 승인 문서에 제안자가 없다. `bot-approval`이 맡는다
