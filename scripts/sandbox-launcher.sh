@@ -207,13 +207,31 @@ if [ "$OS" = Darwin ]; then
   check "밖: 호스트 프로세스의 환경(대조)" 성공 "$(outside procenv "$holder" "$FAKE_ENV")"
   # 막지 못하는 것을 고정한다. 기대와 달라지면 런처의 launcher_env 거부를 다시 검토한다
   check "한계: 호스트 프로세스의 환경" 성공 "$(inside procenv "$holder" "$FAKE_ENV")"
-  kill "$holder"
+  check "호스트 프로세스에 신호 보내기" errno:1 "$(inside signal "$holder")"
+  check "밖: 신호 보내기(대조)" 성공 "$(outside signal "$holder")"
   holder=
 
   check "밖: UDP(대조)" 성공 "$(outside udp 127.0.0.1 9)"
   check "UDP" errno:1 "$(inside udp 127.0.0.1 9)"
   check "밖: DNS 질의(대조)" 성공 "$(outside dns example.com)"
   check "DNS 질의" 없음 "$(inside dns example.com)"
+  check "밖: ICMP(대조)" 성공 "$(outside icmp 127.0.0.1)"
+  check "ICMP" errno:1 "$(inside icmp 127.0.0.1)"
+
+  # 경로 대신 장치 번호와 inode 번호로 연다
+  by_id=/.vol/$(stat -f %d/%i "$SECRET/token")
+  check "밖: 번호로 토큰 읽기(대조)" "$FAKE_TOKEN" "$(cat "$by_id")"
+  out=$(run cat "$by_id")
+  code=$?
+  check "번호로 토큰 읽기" "출력없음 1" "${out:-출력없음} $code"
+
+  # 허용 경로 안에 링크가 생기면 토큰이 그 이름으로 읽힌다
+  ln "$SECRET/token" "$WS/hard-out" && a=만듦 || a=거부
+  check "밖: 토큰의 하드 링크 만들기(대조)" 만듦 "$a"
+  rm -f "$WS/hard-out"
+  sh_run "ln '$SECRET/token' '$WS/hard-in'" >/dev/null
+  [ -e "$WS/hard-in" ] && a=만듦 || a=거부
+  check "토큰의 하드 링크 만들기" 거부 "$a"
 
   inside linger "$WS/linger.pid" "$WS/linger" "$ROOT/outside/linger" >/dev/null
   # 런처가 끝난 뒤에 쓴 것만 보려고 지운다
