@@ -58,11 +58,11 @@ pub struct ExecConfig {
     pub alertmanager: Option<AlertmanagerConfig>,
     /// 이 값이나 `github`가 없으면 승격 핸들러를 만들지 않는다.
     pub promote: Option<PromoteConfig>,
-    /// 이 값이나 `github`가 없으면 리뷰 철회 핸들러를 만들지 않는다.
+    /// 이 값이나 `github`, `ontology`가 없으면 리뷰 철회 핸들러를 만들지 않는다.
     pub dismiss_review: Option<DismissReviewConfig>,
     /// 없으면 IP 차단 핸들러를 만들지 않는다.
     pub block_ip: Option<BlockIpConfig>,
-    /// 없으면 실행 결과를 온톨로지에 보내지 않는다.
+    /// 없으면 실행 결과를 온톨로지에 보내지 않고 리뷰 철회 핸들러를 만들지 않는다.
     pub ontology: Option<OntologyConfig>,
 }
 

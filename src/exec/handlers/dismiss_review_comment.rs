@@ -10,11 +10,14 @@ use serde_json::{Value, json};
 use super::github::{GitHub, Repository, User, text};
 use super::{ExecuteError, Handler, Observation};
 use crate::approval::Approval;
+use crate::config::OntologyConfig;
+use crate::exec::Now;
 use crate::exec::attachments::Attachments;
+use crate::exec::report::Ontology;
 
 const PR_PREFIX: &str = "pr:";
 /// 봇이 그 PR에 올린 리뷰인지를 서명하기 전에 `review_of_pr` 규칙으로 확인한 정의.
-/// 이 저장소에는 게시기의 실행 기록이 없어 그 규칙이 없는 옛 정의의 승인은 받지 않는다.
+/// 그 규칙이 없는 옛 정의의 승인은 받지 않는다.
 const VERSION: &str = "e2dcb7b972a77f8c";
 /// `minimizedReason`은 요청의 `OUTDATED`와 달리 소문자로 돌아온다.
 const REASON: &str = "outdated";
@@ -29,6 +32,9 @@ pub(super) struct DismissReview {
     pub(super) github: GitHub,
     /// 리뷰를 올린 게시기의 계정.
     pub(super) publisher: String,
+    /// 게시기의 실행 기록을 읽을 곳.
+    pub(super) ontology: OntologyConfig,
+    pub(super) now: Now,
 }
 
 #[derive(Deserialize)]
@@ -36,6 +42,15 @@ struct Review {
     node_id: String,
     user: Option<User>,
     state: String,
+}
+
+/// 게시기의 실행이 만든 리뷰. 원본은 온톨로지의 `Execution` 기록이다.
+#[derive(Deserialize)]
+struct Posted {
+    review_id: String,
+    action_type: String,
+    pr: String,
+    result: String,
 }
 
 /// 숨길 수 있는 글 하나. 리뷰 본문이거나 줄 댓글이다.
@@ -88,17 +103,43 @@ fn pull(approval: &Approval) -> Result<(&str, &str), &'static str> {
         .ok_or("pr_format")
 }
 
+/// 저장소의 node ID, PR 번호, 리뷰 번호.
+fn arguments(approval: &Approval) -> Result<(&str, &str, &str), &'static str> {
+    if approval.action_type_version != VERSION {
+        return Err("version_unsupported");
+    }
+    let (repository, number) = pull(approval)?;
+    let review_id = text(approval, "review_id");
+    if !is_number(review_id) {
+        return Err("review_id_format");
+    }
+    Ok((repository, number, review_id))
+}
+
 impl DismissReview {
+    /// 승인한 리뷰가 게시기의 성공한 실행이 그 PR에 남긴 것인지 온톨로지의 기록과 견준다.
+    fn check_origin(&self, approval: &Approval) -> Result<(), &'static str> {
+        let (_, _, review_id) = arguments(approval)?;
+        let posted: Posted = Ontology::open(&self.ontology)
+            .ok()
+            .and_then(|o| o.review(review_id, (self.now)()).ok())
+            .ok_or("origin_unreadable")?
+            .ok_or("origin_not_found")?;
+        if posted.action_type != "post_review_comment"
+            || posted.review_id != review_id
+            || posted.pr != text(approval, "pr")
+        {
+            return Err("origin_ref");
+        }
+        if posted.result != "succeeded" {
+            return Err("origin_not_found");
+        }
+        Ok(())
+    }
+
     /// 승인한 리뷰의 본문과 줄 댓글. 게시기가 그 PR에 올린 의견 리뷰여야 한다.
     fn parts(&self, approval: &Approval) -> Result<Vec<Part>, String> {
-        if approval.action_type_version != VERSION {
-            return Err("version_unsupported".into());
-        }
-        let (repository, number) = pull(approval)?;
-        let review_id = text(approval, "review_id");
-        if !is_number(review_id) {
-            return Err("review_id_format".into());
-        }
+        let (repository, number, review_id) = arguments(approval)?;
         let repo = self
             .github
             .node::<Repository>("ReviewRepository", REPOSITORY, repository)?
@@ -126,6 +167,7 @@ impl DismissReview {
 
     /// 아직 보이는 글의 node ID. 다른 이유로 숨긴 글이 있으면 사람이 다룬 리뷰로 보고 거부한다.
     fn visible(&self, approval: &Approval) -> Result<Vec<String>, String> {
+        self.check_origin(approval)?;
         let parts = self.parts(approval)?;
         if parts.iter().any(Part::hidden_otherwise) {
             return Err("hidden_otherwise".into());
@@ -192,7 +234,7 @@ impl Handler for DismissReview {
             .unwrap_or_else(Observation::Undetermined)
     }
 
-    /// 읽기 3번과 바꾸기 1번의 시간 제한보다 길다.
+    /// 읽기 4번과 바꾸기 1번의 시간 제한보다 길다.
     fn settle_secs(&self) -> i64 {
         120
     }
@@ -200,16 +242,41 @@ impl Handler for DismissReview {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Deref;
+    use std::sync::Arc;
+
     use super::super::testing::{LOGIN, Mock, approval, assert_settling};
     use super::*;
     use crate::approval::ParamValue;
     use crate::config::GithubConfig;
+    use crate::reqauth;
 
     const PUBLISHER: &str = "example-publisher[bot]";
     const LOOKUP: &str = "POST /graphql ReviewRepository";
     const REVIEW: &str = "GET /repos/example-org/example-repo/pulls/7/reviews/9001";
     const GET_PARTS: &str = "POST /graphql ReviewParts";
     const HIDE: &str = "POST /graphql HideReview";
+    const RECORD: &str = "GET /v1/reviews/9001";
+    const NOW: i64 = 1_800_000_010;
+
+    /// GitHub와 온톨로지의 가짜 서버. 앞의 것은 그대로 쓰고 뒤의 것은 이름으로 부른다.
+    struct Servers {
+        github: Mock,
+        ontology: Mock,
+    }
+
+    impl Deref for Servers {
+        type Target = Mock;
+
+        fn deref(&self) -> &Mock {
+            &self.github
+        }
+    }
+
+    /// 게시기가 올린 리뷰의 실행 기록.
+    fn record() -> Value {
+        json!({ "review_id": "9001", "action_type": "post_review_comment", "pr": "pr:R_fake#7", "result": "succeeded" })
+    }
 
     fn dismissal() -> Approval {
         let params = json!({ "pr": "pr:R_fake#7", "review_id": "9001" });
@@ -245,7 +312,7 @@ mod tests {
 
     const OUTDATED: Option<&str> = Some("outdated");
 
-    fn setup(name: &str) -> (Mock, DismissReview) {
+    fn setup(name: &str) -> (Servers, DismissReview) {
         let mock = Mock::new(&format!("dismiss-{name}"));
         let repository = json!({ "nameWithOwner": "example-org/example-repo" });
         mock.on(LOOKUP, 200, &json!({ "data": { "node": repository } }));
@@ -257,8 +324,20 @@ mod tests {
             login: LOGIN.into(),
             token_file: mock.token_file(),
         });
-        let publisher = PUBLISHER.into();
-        (mock, DismissReview { github, publisher })
+        let ontology = Mock::new(&format!("dismiss-{name}-ontology"));
+        ontology.on(RECORD, 200, &record());
+        std::fs::write(ontology.token_file(), "0b".repeat(32)).unwrap();
+        let handler = DismissReview {
+            github,
+            publisher: PUBLISHER.into(),
+            ontology: OntologyConfig {
+                base_url: ontology.base_url(),
+                key_file: ontology.token_file(),
+            },
+            now: Arc::new(|| NOW),
+        };
+        let github = mock;
+        (Servers { github, ontology }, handler)
     }
 
     fn applied() -> Observation {
@@ -374,10 +453,79 @@ mod tests {
             mock.on(REVIEW, 200, &found);
             assert_refused(&mock, &handler, &dismissal(), want);
         }
-        // 다른 PR의 리뷰
+        // 게시기의 기록과 달리 GitHub에서는 다른 PR의 리뷰
+        let mut elsewhere = record();
+        elsewhere["pr"] = json!("pr:R_fake#8");
+        mock.ontology.on(RECORD, 200, &elsewhere);
         assert_refused(&mock, &handler, &with("pr", "pr:R_fake#8"), "http_404");
+        mock.ontology.on(RECORD, 200, &record());
         mock.on(LOOKUP, 200, &json!({ "data": { "node": {} } }));
         assert_refused(&mock, &handler, &dismissal(), "response_malformed");
+    }
+
+    /// 게시기의 기록이 승인한 리뷰의 것이 아니거나 읽을 수 없으면 GitHub를 부르지 않고 거부한다.
+    #[test]
+    fn publisher_record_table() {
+        let (mock, handler) = setup("record");
+        let changed = |field: &str, value: Value| {
+            let mut record = record();
+            record[field] = value;
+            record
+        };
+        let mut short = record();
+        short.as_object_mut().unwrap().remove("result");
+        for (status, answer, want) in [
+            (200, changed("review_id", json!("9002")), "origin_ref"),
+            (200, changed("pr", json!("pr:R_fake#8")), "origin_ref"),
+            (200, changed("pr", json!("pr:R_other#7")), "origin_ref"),
+            (200, changed("action_type", json!("open_pr")), "origin_ref"),
+            (200, changed("result", json!("failed")), "origin_not_found"),
+            (404, json!({ "code": "unknown_review" }), "origin_not_found"),
+            // 이 API가 없는 온톨로지나 프록시의 404
+            (404, json!({}), "origin_unreadable"),
+            (200, json!({}), "origin_unreadable"),
+            (200, short, "origin_unreadable"),
+            (200, changed("pr", Value::Null), "origin_unreadable"),
+            (202, record(), "origin_unreadable"),
+            (401, json!({ "code": "unauthorized" }), "origin_unreadable"),
+            (
+                409,
+                json!({ "code": "ambiguous_review" }),
+                "origin_unreadable",
+            ),
+            (
+                503,
+                json!({ "code": "review_unavailable" }),
+                "origin_unreadable",
+            ),
+        ] {
+            mock.ontology.on(RECORD, status, &answer);
+            assert_refused(&mock, &handler, &dismissal(), want);
+        }
+        std::fs::remove_file(mock.ontology.token_file()).unwrap();
+        assert_refused(&mock, &handler, &dismissal(), "origin_unreadable");
+        assert!(mock.log().is_empty());
+    }
+
+    /// `check`와 `execute`가 저마다 서명한 요청으로 묻고, 숨긴 뒤의 되읽기는 묻지 않는다.
+    #[test]
+    fn publisher_record_is_asked_before_hiding() {
+        let (mock, handler) = setup("asked");
+        let (approval, files) = (dismissal(), Attachments::none());
+        assert_eq!(handler.check(&approval, &files), Ok(()));
+        assert_eq!(handler.execute(&approval, &files), Ok(()));
+        assert_eq!(mock.ontology.log(), [RECORD, RECORD]);
+        for request in mock.ontology.raw_requests() {
+            assert!(request.body.is_empty());
+            let uri = "/v1/reviews/9001";
+            for (name, want) in reqauth::headers(&[0x0b; 32], "guard", NOW, "GET", uri, b"") {
+                assert_eq!(request.headers[name].to_str().unwrap(), want);
+            }
+        }
+
+        mock.ontology.on(RECORD, 503, &json!({}));
+        mock.on(GET_PARTS, 200, &parts([OUTDATED; 3]));
+        assert_eq!(handler.readback(&approval), applied());
     }
 
     #[test]

@@ -62,10 +62,12 @@ pub fn build(
         };
         handlers.push(("close_issue", Box::new(handler)));
         handlers.push(("create_issue", Box::new(CreateIssue(GitHub::new(github)))));
-        if let Some(dismiss_review) = &cfg.dismiss_review {
+        if let (Some(dismiss_review), Some(ontology)) = (&cfg.dismiss_review, &cfg.ontology) {
             let handler = DismissReview {
                 github: GitHub::new(github),
                 publisher: dismiss_review.login.clone(),
+                ontology: ontology.clone(),
+                now: now.clone(),
             };
             handlers.push(("dismiss_review_comment", Box::new(handler)));
         }
@@ -200,6 +202,12 @@ mod tests {
                 "unblock_ip"
             ]
         );
+
+        // 게시기의 기록을 읽을 곳이 없으면 리뷰를 숨기지 않는다
+        let ontology = cfg.ontology.take();
+        assert!(ontology.is_some());
+        assert!(!names(&cfg).contains(&"dismiss_review_comment"));
+        cfg.ontology = ontology;
 
         cfg.promote = None;
         cfg.dismiss_review = None;
