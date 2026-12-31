@@ -1006,3 +1006,339 @@ fn cleanup_startup_refusals() {
     assert_eq!(code(&output), 1);
     assert!(stderr(&output).contains("reason=blocklist_io"));
 }
+
+const REPORT: &str = "report --config guard.toml --store exec.db";
+const ONTOLOGY_KEY: &str = "0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b";
+
+/// 실행 결과를 받는 가짜 온톨로지. 정해 둔 상태와 본문으로만 답한다.
+struct Ontology {
+    answer: Arc<Mutex<(u16, Value)>>,
+    server: MockServer,
+    runtime: tokio::runtime::Runtime,
+}
+
+impl Ontology {
+    /// `setup`의 설정에 이 서버를 더한다.
+    fn new(setup: &Setup) -> Ontology {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let server = runtime.block_on(MockServer::start());
+        let answer = Arc::new(Mutex::new((200, json!({ "status": "executed" }))));
+        let state = answer.clone();
+        let respond = move |_: &Request| {
+            let (status, body) = &*state.lock().unwrap();
+            ResponseTemplate::new(*status).set_body_json(body)
+        };
+        runtime.block_on(server.register(Mock::given(any()).respond_with(respond)));
+        connect_ontology(setup, &server.uri());
+        Ontology {
+            answer,
+            server,
+            runtime,
+        }
+    }
+
+    fn answers(&self, status: u16, body: Value) {
+        *self.answer.lock().unwrap() = (status, body);
+    }
+
+    fn refuses(&self, status: u16, code: &str) {
+        self.answers(status, json!({ "code": code }));
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        let received = self.runtime.block_on(self.server.received_requests());
+        received.unwrap()
+    }
+
+    /// 받은 본문의 `nonce`. 받은 순서대로다.
+    fn nonces(&self) -> Vec<String> {
+        let nonce = |r: &Request| r.body_json::<Value>().unwrap()["nonce"].clone();
+        let text = |v: Value| v.as_str().unwrap().to_owned();
+        self.requests().iter().map(nonce).map(text).collect()
+    }
+}
+
+fn connect_ontology(setup: &Setup, base_url: &str) {
+    write_token(&setup.path("ontology-key"), ONTOLOGY_KEY);
+    let config = format!(
+        "{}\n[exec.ontology]\nbase_url = \"{base_url}\"\nkey_file = \"{}\"\n",
+        setup.config(),
+        setup.text("ontology-key")
+    );
+    std::fs::write(setup.path("guard.toml"), config).unwrap();
+}
+
+fn next_envelope(setup: &Setup, id: char) {
+    std::fs::write(setup.path("envelope.json"), envelope(id, "test")).unwrap();
+}
+
+/// 요청 서명을 `docs/gate-api.md`(bot-approval)의 규칙대로 다시 계산한다.
+fn ontology_signature(request: &Request) -> String {
+    use hmac::{Hmac, KeyInit, Mac};
+    let mut mac = Hmac::<sha2::Sha256>::new_from_slice(&[0x0b; 32]).unwrap();
+    let at = request.headers["x-ai-workkit-timestamp"].to_str().unwrap();
+    let head = format!("guard\n{at}\nPOST\n{}\n", request.url.path());
+    mac.update(b"ai-workkit/request/v1\0");
+    mac.update(head.as_bytes());
+    mac.update(&request.body);
+    let sum = mac.finalize().into_bytes();
+    let hex: String = sum.iter().map(|b| format!("{b:02x}")).collect();
+    format!("v1={hex}")
+}
+
+#[test]
+fn run_sends_result_to_ontology() {
+    let setup = Setup::new("ontology-run");
+    let ontology = Ontology::new(&setup);
+    let started = now();
+    let output = setup.exec(RUN);
+    assert_eq!(
+        (code(&output), records(&output).len()),
+        (0, 1),
+        "{output:?}"
+    );
+    let want = format!("bot-guard: exec: nonce={} ontology=recorded", nonce('a'));
+    assert_eq!(stderr(&output).lines().last(), Some(want.as_str()));
+
+    let requests = ontology.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method.as_str(), "POST");
+    assert_eq!(request.url.path(), "/v1/proposals/prop-a/executions");
+    assert_eq!(request.headers["x-ai-workkit-caller"], "guard");
+    let signed = &request.headers["x-ai-workkit-signature"];
+    assert_eq!(signed, ontology_signature(request).as_str());
+    let mut body: Value = request.body_json().unwrap();
+    for field in ["started_at", "finished_at"] {
+        let at = body[field].take().as_i64().unwrap();
+        assert!((started..=now()).contains(&at), "{field}");
+    }
+    let want = json!({
+        "nonce": nonce('a'), "key_id": "bot-approval-test", "executor_version": "0.0.0",
+        "started_at": null, "finished_at": null, "result": "succeeded",
+        "reason": "readback_ok", "external_ref": format!("{REPO}#12"),
+    });
+    assert_eq!(body, want);
+
+    // 보낸 결과는 다시 보내지 않는다. 표시를 잃으면 같은 내용을 다시 보낸다
+    assert_eq!(code(&setup.exec(REPORT)), 0);
+    assert_eq!(ontology.requests().len(), 1);
+    std::fs::remove_file(setup.path("exec.db.sent")).unwrap();
+    assert_eq!(code(&setup.exec(REPORT)), 0);
+    let requests = ontology.requests();
+    assert_eq!(requests[0].body, requests[1].body);
+}
+
+/// 온톨로지가 멈춰도 실행의 결과, 종료 코드, 기록 줄이 같고 밀린 결과는 `report`가 보낸다.
+#[test]
+fn outage_changes_nothing_and_report_catches_up() {
+    let setup = Setup::new("ontology-outage");
+    let ontology = Ontology::new(&setup);
+    ontology.refuses(503, "record_unavailable");
+    let status = |output: &Output| records(output)[0]["bot.execution_status"].clone();
+
+    let done = setup.exec(RUN);
+    assert_eq!((code(&done), status(&done)), (0, json!("success")));
+    assert!(stderr(&done).contains("ontology=unsent reason=http_503"));
+    setup.github(|g| g.post = 403);
+    next_envelope(&setup, 'b');
+    let failed = setup.exec(RUN);
+    assert_eq!((code(&failed), status(&failed)), (1, json!("failure")));
+    // 결과를 모르는 실행은 보내지 않는다
+    setup.github(|g| (g.post, g.list) = (500, 500));
+    next_envelope(&setup, 'c');
+    assert_eq!(code(&setup.exec(RUN)), 3);
+    assert_eq!(ontology.nonces(), [nonce('a'), nonce('b')]);
+
+    let external = setup.requests();
+    assert_eq!(code(&setup.exec(REPORT)), 1);
+    ontology.answers(200, json!({ "status": "executed" }));
+    let report = setup.exec(REPORT);
+    assert_eq!((code(&report), report.stdout.len()), (0, 0), "{report:?}");
+    assert_eq!(ontology.nonces()[4..], [nonce('a'), nonce('b')]);
+    let failed: Value = ontology.requests()[5].body_json().unwrap();
+    assert_eq!(failed["result"], "failed");
+    assert_eq!(failed["reason"], "not_applied");
+    assert_eq!(failed.get("external_ref"), None);
+    // 보내는 명령은 실행하지도 되읽지도 않는다
+    assert_eq!(setup.requests(), external);
+
+    // 확정된 뒤에 보낸다
+    let issue = json!({
+        "number": 31, "title": "응답 지연 증가", "user": { "login": "example-bot" }, "labels": [],
+        "body": format!("{BODY}\n\n<!-- bot-guard proposal_id=prop-c -->"),
+    });
+    setup.github(|g| (g.list, g.issues) = (200, vec![issue]));
+    assert_eq!(code(&setup.exec(RECONCILE)), 0);
+    assert_eq!(ontology.nonces()[6..], [nonce('c')]);
+    let settled: Value = ontology.requests()[6].body_json().unwrap();
+    assert_eq!(settled["result"], "succeeded");
+}
+
+/// 답하지 않거나 닫힌 온톨로지, 적을 수 없는 표시 파일.
+#[test]
+fn unreachable_ontology_keeps_exit_code() {
+    let setup = Setup::new("ontology-unreachable");
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", silent.local_addr().unwrap());
+    connect_ontology(&setup, &base_url);
+    let lock = setup.path("exec.db.lock");
+    let unlocked = std::thread::spawn(move || {
+        let request = silent.accept().unwrap();
+        let free = std::fs::File::open(lock).unwrap().try_lock().is_ok();
+        (request, free)
+    });
+    let output = setup.exec(RUN);
+    assert_eq!((code(&output), records(&output).len()), (0, 1));
+    assert!(stderr(&output).contains("ontology=unsent reason=timeout"));
+    // 답을 기다리는 동안 다음 승인을 막지 않는다
+    assert!(unlocked.join().unwrap().1);
+
+    next_envelope(&setup, 'b');
+    let output = setup.exec(RUN);
+    assert_eq!((code(&output), records(&output).len()), (0, 1));
+    assert!(stderr(&output).contains("ontology=unsent reason=transport"));
+
+    std::fs::remove_file(setup.path("exec.db.sent")).unwrap();
+    std::fs::create_dir(setup.path("exec.db.sent")).unwrap();
+    next_envelope(&setup, 'c');
+    let output = setup.exec(RUN);
+    assert_eq!((code(&output), records(&output).len()), (0, 1));
+    assert!(stderr(&output).contains("온톨로지에 결과를 보내지 못했습니다"));
+    assert_eq!(refused(&setup.exec(REPORT)), "store");
+}
+
+/// 상태와 코드가 모두 맞는 거부만 다시 보내지 않는다.
+#[test]
+fn ontology_refusals_table() {
+    let setup = Setup::new("ontology-refusals");
+    let ontology = Ontology::new(&setup);
+    assert_eq!(code(&setup.exec(RUN)), 0);
+    for (status, body, resent) in [
+        (400, json!({ "code": "bad_request" }), false),
+        (404, json!({ "code": "unknown_proposal" }), false),
+        (409, json!({ "code": "action_changed" }), false),
+        (409, json!({ "code": "execution_conflict" }), false),
+        (409, json!({ "code": "proposal_closed" }), false),
+        (413, json!({ "code": "too_large" }), false),
+        (200, json!({}), true),
+        (200, json!({ "status": "" }), true),
+        (302, json!({ "code": "unknown_proposal" }), true),
+        (400, json!({ "code": "proposal_closed" }), true),
+        (401, json!({ "code": "unauthorized" }), true),
+        (403, json!({ "code": "wrong_caller" }), true),
+        (404, json!({}), true),
+        (404, json!("unknown_proposal"), true),
+        (409, json!({ "code": "new_code" }), true),
+        (503, json!({ "code": "record_unavailable" }), true),
+    ] {
+        let case = format!("{status} {body}");
+        std::fs::remove_file(setup.path("exec.db.sent")).unwrap();
+        ontology.answers(status, body);
+        let before = ontology.requests().len();
+        let first = setup.exec(REPORT);
+        assert_eq!(code(&first), 1, "{case}");
+        let word = if resent { "unsent" } else { "refused" };
+        assert!(
+            stderr(&first).contains(&format!("ontology={word}")),
+            "{case}"
+        );
+        assert_eq!(code(&setup.exec(REPORT)), i32::from(resent), "{case}");
+        let sent = ontology.requests().len() - before;
+        assert_eq!(sent, 1 + usize::from(resent), "{case}");
+    }
+}
+
+/// 밀린 건이 많을 때 멈춘 온톨로지를 건마다 기다리지 않는다.
+#[test]
+fn report_stops_after_failures_in_a_row() {
+    let setup = Setup::new("ontology-backlog");
+    let ontology = Ontology::new(&setup);
+    assert_eq!(code(&setup.exec(RUN)), 0);
+    let conn = rusqlite::Connection::open(setup.path("exec.db")).unwrap();
+    for id in ['b', 'c', 'd', 'e'] {
+        let copy = "INSERT INTO execution (nonce, proposal_id, action, target, envelope, state, \
+             reason, detail, external_ref, claimed_at, calling_at, finished_at, resolved_by) \
+             SELECT ?1, ?2, action, target, envelope, state, reason, detail, external_ref, \
+             claimed_at + 1, calling_at, claimed_at - 5, resolved_by FROM execution WHERE nonce = ?3";
+        conn.execute(copy, [nonce(id), format!("prop/{id}"), nonce('a')])
+            .unwrap();
+    }
+    drop(conn);
+    ontology.refuses(503, "record_unavailable");
+    let output = setup.exec(REPORT);
+    assert_eq!(code(&output), 1);
+    assert_eq!(ontology.nonces()[1..], ['b', 'c', 'd'].map(nonce));
+    assert!(stderr(&output).contains("더 있습니다(1건)"), "{output:?}");
+
+    // 실행기가 저장소를 쓰는 동안에도 보낸다
+    let lock = std::fs::File::options()
+        .write(true)
+        .open(setup.path("exec.db.lock"))
+        .unwrap();
+    lock.try_lock().unwrap();
+    ontology.answers(200, json!({ "status": "executed" }));
+    assert_eq!(code(&setup.exec(REPORT)), 0);
+    assert_eq!(ontology.nonces()[4..], ['b', 'c', 'd', 'e'].map(nonce));
+    let last = &ontology.requests()[4];
+    assert_eq!(last.url.path(), "/v1/proposals/prop%2Fb/executions");
+    let last: Value = last.body_json().unwrap();
+    assert_eq!(last["finished_at"], last["started_at"]);
+}
+
+#[test]
+fn report_withholds_secret_result() {
+    let setup = Setup::new("ontology-secret");
+    let ontology = Ontology::new(&setup);
+    ontology.refuses(503, "record_unavailable");
+    assert_eq!(code(&setup.exec(RUN)), 0);
+    ontology.answers(200, json!({ "status": "executed" }));
+    for secret in [TOKEN, ALERT_TOKEN, ONTOLOGY_KEY] {
+        let conn = rusqlite::Connection::open(setup.path("exec.db")).unwrap();
+        conn.execute("UPDATE execution SET external_ref = ?1", [secret])
+            .unwrap();
+        drop(conn);
+        let output = setup.exec(REPORT);
+        assert_eq!(code(&output), 1);
+        assert!(stderr(&output).contains("ontology=unsent reason=secret"));
+        assert!(!stderr(&output).contains(secret));
+    }
+    assert_eq!(ontology.requests().len(), 1);
+}
+
+#[test]
+fn ontology_startup_refusals() {
+    let setup = Setup::new("ontology-startup");
+    // 절이 없으면 보내지 않는다
+    assert_eq!(refused(&setup.exec(REPORT)), "exec_config_missing");
+    let ontology = Ontology::new(&setup);
+    let none = REPORT.replace("exec.db", "none.db");
+    assert_eq!(refused(&setup.exec(&none)), "store");
+    assert!(!setup.path("none.db").exists());
+    assert!(!setup.path("none.db.sent").exists());
+    for key in ["abcdefghijklmnopqrst", &ONTOLOGY_KEY[2..]] {
+        write_token(&setup.path("ontology-key"), key);
+        for line in [RUN, RECONCILE, REPORT] {
+            let output = setup.exec(line);
+            assert_eq!(refused(&output), "token_unavailable", "{line}");
+            assert!(!stderr(&output).contains(key));
+        }
+    }
+    assert_eq!((setup.requests(), ontology.requests().len()), (0, 0));
+}
+
+/// 실행하는 동안 키 파일이 사라져도 결과와 기록 줄은 그대로다.
+#[test]
+fn ontology_key_removed_during_run() {
+    let setup = Setup::new("ontology-key-removed");
+    let ontology = Ontology::new(&setup);
+    let key = setup.path("ontology-key");
+    setup.github(|g| g.on_post = Some(Box::new(move || std::fs::remove_file(&key).unwrap())));
+    let output = setup.exec(RUN);
+    assert_eq!((code(&output), records(&output).len()), (0, 1));
+    assert_eq!(ontology.requests().len(), 1);
+}

@@ -109,13 +109,21 @@ pub fn create_store(path: &Path, now_unix: i64) -> Result<(), StoreError> {
 }
 
 /// 선점 커밋이 전원 차단 뒤 되돌아가면 같은 승인을 다시 실행하게 되므로 내구성 설정을 둔다.
-fn connect(path: &Path) -> Result<Connection, StoreError> {
+pub(super) fn connect(path: &Path) -> Result<Connection, StoreError> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.pragma_update(None, "journal_mode", "DELETE")?;
     conn.pragma_update(None, "synchronous", "EXTRA")?;
     conn.pragma_update(None, "fullfsync", "ON")?;
     Ok(conn)
+}
+
+/// 링크로 열어도 옆 파일(`.lock`, `.sent`)의 이름이 같게 한다.
+pub(super) fn canonical(path: &Path) -> Result<PathBuf, StoreError> {
+    path.canonicalize().map_err(|e| match e.kind() {
+        ErrorKind::NotFound => StoreError::Missing,
+        _ => e.into(),
+    })
 }
 
 fn lock_path(db: &Path) -> PathBuf {
@@ -162,20 +170,14 @@ pub(super) struct Store {
 
 impl Store {
     pub(super) fn open(path: &Path) -> Result<Store, StoreError> {
-        let path = path.canonicalize().map_err(|e| match e.kind() {
-            ErrorKind::NotFound => StoreError::Missing,
-            _ => e.into(),
-        })?;
+        let path = canonical(path)?;
         let lock = Lock::acquire(&path)?;
         let conn = connect(&path)?;
         let check: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         if check != "ok" {
             return Err(StoreError::Corrupt(check));
         }
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != SCHEMA_VERSION {
-            return Err(StoreError::UnknownSchema(version));
-        }
+        check_version(&conn)?;
         Ok(Store { conn, _lock: lock })
     }
 
@@ -385,6 +387,38 @@ fn envelope(conn: &Connection, nonce: &str) -> Result<Vec<u8>, StoreError> {
     )?)
 }
 
+/// 끝난 실행을 읽는 연결. 잠금 파일을 잡지 않아 다른 실행기가 도는 동안에도 읽는다.
+pub(super) struct Finished(Connection);
+
+impl Finished {
+    pub(super) fn open(path: &Path) -> Result<Finished, StoreError> {
+        let conn = read_only(path)?;
+        check_version(&conn)?;
+        Ok(Finished(conn))
+    }
+
+    /// `started`와 `unknown`은 결과가 정해지지 않아 돌려주지 않는다.
+    pub(super) fn rows(&self) -> Result<Vec<Row>, StoreError> {
+        select(&self.0, "state IN ('succeeded', 'failed')", [])
+    }
+
+    pub(super) fn envelope(&self, nonce: &str) -> Result<Vec<u8>, StoreError> {
+        envelope(&self.0, nonce)
+    }
+}
+
+fn read_only(path: &Path) -> Result<Connection, StoreError> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    Ok(Connection::open_with_flags(path, flags)?)
+}
+
+fn check_version(conn: &Connection) -> Result<(), StoreError> {
+    match conn.query_row("PRAGMA user_version", [], |r| r.get(0))? {
+        SCHEMA_VERSION => Ok(()),
+        version => Err(StoreError::UnknownSchema(version)),
+    }
+}
+
 /// 성공으로 끝난 행과 그 봉투. 새것부터. `column`은 코드에 적은 이름이다.
 /// 읽기 전용으로 따로 연다. 실행하는 동안 `Store`의 연결은 `Executor`가 쓰고 있다.
 pub(super) fn succeeded(
@@ -393,8 +427,7 @@ pub(super) fn succeeded(
     column: &'static str,
     value: &str,
 ) -> Result<Vec<(Row, Vec<u8>)>, StoreError> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)?;
+    let conn = read_only(path)?;
     let condition = format!("state = 'succeeded' AND action = ?1 AND {column} = ?2");
     select(&conn, &condition, [action, value])?
         .into_iter()

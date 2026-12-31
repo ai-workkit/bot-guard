@@ -9,6 +9,7 @@ pub mod handlers;
 mod http;
 mod origin;
 mod record;
+mod report;
 mod store;
 mod verdict;
 

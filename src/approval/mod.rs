@@ -72,6 +72,11 @@ pub struct Verified {
     pub key_id: String,
 }
 
+/// 봉투에 적힌 키 이름. 이미 검증하고 저장한 봉투에만 쓴다.
+pub(crate) fn key_id(envelope_bytes: &[u8]) -> Option<String> {
+    Some(envelope::parse(envelope_bytes).ok()?.key_id)
+}
+
 /// 검사 순서는 README 「승인 문서 형식 v2」의 검사 순서와 같다. 서명 확인 전에는 payload를 해석하지 않는다.
 pub fn verify(
     envelope_bytes: &[u8],

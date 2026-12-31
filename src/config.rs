@@ -62,6 +62,29 @@ pub struct ExecConfig {
     pub dismiss_review: Option<DismissReviewConfig>,
     /// 없으면 IP 차단 핸들러를 만들지 않는다.
     pub block_ip: Option<BlockIpConfig>,
+    /// 없으면 실행 결과를 온톨로지에 보내지 않는다.
+    pub ontology: Option<OntologyConfig>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OntologyConfig {
+    pub base_url: String,
+    /// 요청 서명 키. 호출자 `guard`의 키다.
+    pub key_file: PathBuf,
+}
+
+impl OntologyConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        let field = if !is_base_url(&self.base_url) {
+            "exec.ontology.base_url"
+        } else if !self.key_file.is_absolute() {
+            "exec.ontology.key_file"
+        } else {
+            return Ok(());
+        };
+        Err(ConfigError::BadValue { field })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -464,6 +487,7 @@ struct RawExec {
     promote: Option<PromoteConfig>,
     dismiss_review: Option<DismissReviewConfig>,
     block_ip: Option<RawBlockIp>,
+    ontology: Option<OntologyConfig>,
 }
 
 #[derive(Deserialize)]
@@ -562,6 +586,9 @@ impl TryFrom<RawExec> for ExecConfig {
         if let Some(dismiss_review) = &raw.dismiss_review {
             dismiss_review.check()?;
         }
+        if let Some(ontology) = &raw.ontology {
+            ontology.check()?;
+        }
         let block_ip = raw.block_ip.map(|b| b.read(&raw.lists)).transpose()?;
         Ok(ExecConfig {
             allow: raw.allow,
@@ -575,6 +602,7 @@ impl TryFrom<RawExec> for ExecConfig {
             promote: raw.promote,
             dismiss_review: raw.dismiss_review,
             block_ip,
+            ontology: raw.ontology,
         })
     }
 }
@@ -1001,6 +1029,26 @@ mod tests {
         ] {
             assert!(matches!(exec(toml), Err(ConfigError::Parse(_))), "{toml}");
         }
+    }
+
+    #[test]
+    fn ontology_table() {
+        let read = |base_url: &str, key_file: &str| {
+            let text = format!("base_url = \"{base_url}\"\nkey_file = \"{key_file}\"");
+            exec(&format!("[exec.ontology]\n{text}")).map(|e| e.ontology.unwrap())
+        };
+        for good in ["https://ontology.example.com", "http://127.0.0.1:20080"] {
+            assert_eq!(read(good, "/run/key").unwrap().base_url, good);
+        }
+        let bad = |field| Err(ConfigError::BadValue { field });
+        for (base_url, key_file, field) in [
+            ("http://ontology", "/run/key", "exec.ontology.base_url"),
+            ("https://a.example/v1", "/run/key", "exec.ontology.base_url"),
+            ("https://a.example", "key", "exec.ontology.key_file"),
+        ] {
+            assert_eq!(read(base_url, key_file), bad(field), "{base_url}");
+        }
+        assert_eq!(exec("[exec]").unwrap().ontology, None);
     }
 
     fn alertmanager(base_url: &str, rest: &str) -> Result<AlertmanagerConfig, ConfigError> {

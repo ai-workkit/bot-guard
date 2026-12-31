@@ -10,5 +10,6 @@ pub mod exec;
 pub mod mcp;
 mod parse_error;
 pub mod proxy;
+mod reqauth;
 pub mod sandbox;
 mod token;
