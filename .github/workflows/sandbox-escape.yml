@@ -7,6 +7,9 @@ on:
       - scripts/sandbox-launcher.sh
       - scripts/proxy-sandbox.sh
       - scripts/mcp-client.mjs
+      - scripts/sandbox-browser.sh
+      - scripts/sandbox-browser.mjs
+      - docs/examples/**
       - scripts/sandbox-connect.mjs
       - scripts/sandbox-refused.sh
       - scripts/sandbox-filters.sh
@@ -25,6 +28,8 @@ env:
   SRT_INTEGRITY: sha512-uwaZWMpoaZ8mqIsbCRwtsTMFi1eXcuKSZryjijvej63jb8y934KE3B9VMIAUZkpQOV2YECVjeJWNJccd5yz0Og==
   MCP_CLIENT_VERSION: 2.6.0
   MCP_CLIENT_INTEGRITY: sha512-I7lOxh0EitQQ8NkzuA7uQ5iF2adnJerxi0TVoLm5ARl7SnlrzpxeO6oH5QjedITWgndGT/j1gJJeUDLbqPOY3A==
+  PLAYWRIGHT_VERSION: 1.66.1
+  PLAYWRIGHT_INTEGRITY: sha512-lP5efAl+gYWinAxY57w9Nmrx84KG5xTxwNkMp+wygEFVXHLLjSIoVqRqW0DgJlLcTdr4qOKjyiyMb3tLHxJBAg==
 jobs:
   escape:
     runs-on: ${{ matrix.os }}
@@ -61,6 +66,26 @@ jobs:
           npm install --prefix "$HOME/.cache/ai-workkit/mcp-client" "@modelcontextprotocol/client@$MCP_CLIENT_VERSION"
           got=$(npm view "@modelcontextprotocol/client@$MCP_CLIENT_VERSION" dist.integrity)
           test "$got" = "$MCP_CLIENT_INTEGRITY"
+      - name: Playwright 버전 고정 설치와 integrity 확인, Chromium 받기
+        run: |
+          dir="$HOME/.cache/ai-workkit/playwright"
+          npm install --prefix "$dir" --ignore-scripts "playwright-core@$PLAYWRIGHT_VERSION"
+          got=$(npm view "playwright-core@$PLAYWRIGHT_VERSION" dist.integrity)
+          test "$got" = "$PLAYWRIGHT_INTEGRITY"
+          PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ai-workkit/chromium" \
+            node "$dir/node_modules/playwright-core/cli.js" install --with-deps --only-shell chromium
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ai-workkit/ui-qa
+          ref: afc593aecfccfc9cf6cbf66ea3e39a9f3821b598
+          path: ui-qa
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ui-qa/go.mod
+          cache: false
+      - name: ui-qa 데모 빌드
+        run: go build -C ui-qa -o "$HOME/.cache/ai-workkit/uiqa-demo" ./cmd/demo
       - name: 탈출 시나리오
         run: SRT_BIN="$HOME/.cache/ai-workkit/srt/node_modules/.bin/srt" scripts/sandbox-escape.sh
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -68,7 +93,7 @@ jobs:
           toolchain: 1.100.1
       - name: 런처 빌드
         run: cargo build --locked
-      - name: 런처와 프록시 시나리오
+      - name: 런처, 프록시, 브라우저 시나리오
         shell: bash
         run: |
           # GitHub 러너가 물려주는 디스크립터를 닫는다. 남아 있으면 런처가 Linux에서 거부한다(255는 bash가 쓰는 번호)
@@ -85,6 +110,9 @@ jobs:
           scripts/sandbox-launcher.sh
           # 같은 단계에 두어 위에서 닫은 디스크립터 상태로 돌린다
           scripts/proxy-sandbox.sh
+          DEMO_BIN="$HOME/.cache/ai-workkit/uiqa-demo" PLAYWRIGHT_DIR="$HOME/.cache/ai-workkit/playwright" \
+            CHROMIUM_BIN="$(find "$HOME/.cache/ai-workkit/chromium" -type f -name chrome-headless-shell)" \
+            scripts/sandbox-browser.sh
 
           # 샌드박스를 띄울 수 없는 상태에서 거부하는지 본다. 호스트 설정 변경은 일회용 러너에서만 한다
           not_started="backend_probe: 샌드박스가 뜨지"

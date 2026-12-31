@@ -69,6 +69,8 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 | `testdata/proxy/` | 프록시 설정 예시. 가장 작은 `proxy.toml`, GitHub 도구 아홉 개를 둔 `github.toml` | 있음 |
 | `scripts/proxy-sandbox.sh`, `scripts/mcp-client.mjs` | 실제 srt 안에서 프록시에만 닿는지, 공식 MCP 클라이언트로 도구를 부르는지 확인 | 있음 |
 | `guard.toml.example` | `[approval]`과 `[exec]` 설정 예시 | 있음 |
+| `scripts/sandbox-browser.sh`, `scripts/sandbox-browser.mjs` | 실제 srt 안의 Chromium이 ui-qa 데모만 여는지 확인 | 있음 |
+| `docs/examples/` | 정책 예시(ui-qa 데모를 여는 브라우저) | 있음 |
 | `docs/decisions/` | 샌드박스 방식 결정 등 | 계획 |
 
 ## 권한 경계
@@ -196,6 +198,29 @@ node = "/opt/node/bin/node"
 | 125 | 런처의 거부. 표준 오류 마지막 줄이 `bot-guard: refused: <코드>: <설명>` |
 | 126, 127 | 명령을 실행할 수 없음, 찾을 수 없음 |
 | 128+n | 신호 n으로 종료. 런처가 SIGHUP·SIGINT·SIGTERM을 받은 실행은 129·130·143 |
+
+### 샌드박스 안 화면 도구
+
+에이전트가 화면을 여는 도구(Playwright의 Chromium)를 런처 안에서 쓰는 방법. 정책 예시는 [ui-qa-browser.toml](docs/examples/ui-qa-browser.toml). 런처의 기본값과 srt 설정은 바꾸지 않는다.
+
+- 데모는 샌드박스 밖에서 `127.0.0.1:<포트>`로 먼저 띄우고 그 주소를 `network.domains`에 적는다. macOS의 샌드박스 안에서는 포트를 열 수 없다(`EPERM`)
+- 브라우저는 srt가 준 `HTTP_PROXY`를 거친다. Playwright는 이 변수를 읽지 않으므로 `proxy`에 `server`, `username`, `password`를 나눠 적는다. 루프백 주소도 프록시로 보내는 것은 Playwright가 한다
+- 화면을 여는 http 주소가 허용 목록 밖이면 브라우저 오류가 아니라 srt가 준 403 화면이 열린다. 상태 코드를 확인한다. https는 `ERR_TUNNEL_CONNECTION_FAILED`다
+- `--single-process`로 띄운다. 여러 프로세스로 뜨면 macOS에서 Mach 포트 등록(`bootstrap_check_in`)이 막혀 시작하다 죽는다. Chromium이 공식으로 지원하는 방식은 아니다
+- Chromium 자체의 샌드박스는 끈다(`chromiumSandbox: false`). 화면이 브라우저의 취약점을 뚫으면 같은 런처 안의 에이전트가 가진 것(모델 자격 증명, 작업 사본)에 닿는다. 모르는 사이트를 여는 용도로 쓰지 않는다
+
+확인 방법. 모델은 부르지 않는다. `DEMO_BIN`은 ui-qa의 `cmd/demo`를 빌드한 파일이다.
+
+```sh
+npm install --prefix "$HOME/.cache/ai-workkit/playwright" --ignore-scripts playwright-core@1.66.1
+PLAYWRIGHT_BROWSERS_PATH="$HOME/.cache/ai-workkit/chromium" \
+  node "$HOME/.cache/ai-workkit/playwright/node_modules/playwright-core/cli.js" install --only-shell chromium
+SRT_PKG="$HOME/.cache/ai-workkit/srt/node_modules/@anthropic-ai/sandbox-runtime" \
+  NODE_BIN="$(node -p 'fs.realpathSync(process.execPath)')" BOT_GUARD="$PWD/target/debug/bot-guard" \
+  DEMO_BIN=<데모 실행 파일> PLAYWRIGHT_DIR="$HOME/.cache/ai-workkit/playwright" \
+  CHROMIUM_BIN="$(find "$HOME/.cache/ai-workkit/chromium" -type f -name chrome-headless-shell)" \
+  scripts/sandbox-browser.sh
+```
 
 ## 도구 프록시
 
@@ -340,7 +365,7 @@ bot-guard: proxy: call tool=read_issue result=ok status=200 bytes=5120 ms=231 up
 샌드박스에서 닿는 방법:
 
 - 정책의 `network.domains`에 `127.0.0.1:<프록시 포트>`를 적음. 포트 생략, 다른 IP, `localhost`는 거부
-- 런처는 그 포트에 무엇이 듣는지 확인하지 않음. 도구 프록시 포트만 적음
+- 런처는 그 포트에 무엇이 듣는지 확인하지 않음. 도구 프록시와 화면 테스트용 데모처럼 에이전트가 닿아도 되는 포트만 적음
 - srt가 `NO_PROXY`에 `127.0.0.1`을 넣으므로 클라이언트는 `NO_PROXY`를 무시하고 `HTTP_PROXY`를 써야 함(`curl --noproxy ''`)
 - TCP로 열면 같은 호스트의 다른 사용자도 도구를 부를 수 있음. 허용 목록 안의 읽기만 되고 토큰은 나가지 않음
 
@@ -892,6 +917,8 @@ cargo deny --locked check
 - macOS의 파일 키체인은 파일이 허용 경로 밖이면 항목이 읽히지 않는다(시험용 키체인으로 확인). 데이터 보호 키체인(iCloud 키체인 포함)과 `/Library/Keychains`를 `read`로 연 경우는 확인하지 못했다. 확인 전까지 macOS 키체인에 변경 토큰을 두지 않는다
 - macOS에서 Apple Events와 `open`으로 다른 앱에 일을 시키는 경로, Intel Mac은 확인하지 못했다
 - 실제 에이전트(모델 호출 포함) 실행은 확인하지 못했다(#15)
+- 샌드박스 안 Chromium은 macOS arm64에서 `scripts/sandbox-browser.sh`로 확인했다(Playwright 1.66.1, srt 0.0.84). 데모 열기와 화면 저장, 허용 밖 주소(다른 루프백 포트, http, https, 화면의 `fetch`와 WebSocket, 프록시를 거치지 않은 접속)와 토큰 파일의 거부까지다. WebRTC는 확인하지 않았다
+- Linux의 같은 확인은 `sandbox-escape` 워크플로가 맡고 아직 돌지 않았다. 유닉스 소켓과 새 네임스페이스를 막고 네트워크를 끊은 컨테이너(arm64)에서 같은 옵션의 Chromium이 데모를 여는 것까지만 봤다. bwrap과 srt는 쓰지 않은 확인이다
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
 - GitHub 핸들러는 127.0.0.1의 mock 서버로만 확인했다. 실제 토큰으로 이슈와 PR을 만드는 것, GitHub의 읽기 지연에 `settle_secs`(이슈 120초, PR 300초)가 맞는지는 확인하지 못했다(#9의 토큰이 필요함)
 - GitHub가 이슈와 PR 본문을 바이트 그대로 돌려주는지 확인하지 못했다. 다르면 정상 실행이 `readback_mismatch`(`body`)가 된다. 제목과 본문 길이의 실제 상한도 확인하지 못했다. 넘으면 422라 적용되지 않은 것으로 기록한다
