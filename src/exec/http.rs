@@ -28,6 +28,8 @@ pub(super) enum Failure {
     Timeout,
     TooLarge,
     Transport,
+    /// HTTP 200이지만 GraphQL 응답에 `errors`가 있다. 일부만 적용됐을 수 있다.
+    GraphQl,
 }
 
 impl From<Failure> for String {
@@ -40,6 +42,7 @@ impl From<Failure> for String {
             Failure::Timeout => "timeout".into(),
             Failure::TooLarge => "response_too_large".into(),
             Failure::Transport => "transport".into(),
+            Failure::GraphQl => "graphql_error".into(),
         }
     }
 }
@@ -241,6 +244,7 @@ mod tests {
             (Failure::Timeout, unclear("timeout")),
             (Failure::TooLarge, unclear("response_too_large")),
             (Failure::Transport, unclear("transport")),
+            (Failure::GraphQl, unclear("graphql_error")),
         ] {
             assert_eq!(Err(failure.into()), want);
         }

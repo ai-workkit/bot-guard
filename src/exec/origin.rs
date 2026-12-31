@@ -18,6 +18,8 @@ pub trait Origins: Send + Sync {
     fn by_proposal(&self, action: &str, proposal_id: &str) -> Result<Origin, &'static str>;
     /// 그 대상에 실행해 성공한 건. 새것부터이고 비어 있지 않다.
     fn by_target(&self, action: &str, target: &str) -> Result<Vec<Origin>, &'static str>;
+    /// 그 `external_ref`를 남기고 성공한 가장 최근 건.
+    fn by_ref(&self, action: &str, external_ref: &str) -> Result<Origin, &'static str>;
 }
 
 /// 1회 실행 저장소에서 찾는다. 저장한 봉투를 실행한 시각으로 다시 검증한다.
@@ -83,5 +85,10 @@ impl Origins for StoreOrigins {
             }
         }
         Ok(origins)
+    }
+
+    fn by_ref(&self, action: &str, external_ref: &str) -> Result<Origin, &'static str> {
+        let found = self.find(action, "external_ref", external_ref)?;
+        self.verified(&found[0].0, &found[0].1)
     }
 }

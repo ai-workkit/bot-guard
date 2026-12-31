@@ -1,7 +1,7 @@
 //! GitHub 핸들러가 함께 쓰는 이름·경로 규칙, 제안 표식, 커밋 만들기와 조회.
 
 use serde::Deserialize;
-use serde::de::IgnoredAny;
+use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -69,6 +69,32 @@ impl GitHub {
             ),
             login: cfg.login.clone(),
         }
+    }
+
+    /// GraphQL 요청 하나. `operation`은 `query`에 적은 이름이고 값은 `variables`로만 넘긴다.
+    pub(super) fn graphql<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        query: &str,
+        variables: &Value,
+    ) -> Result<T, Failure> {
+        let body = json!({ "operationName": operation, "query": query, "variables": variables });
+        let answer: Answer = self.api.send(Method::POST, "/graphql", &body, 200)?;
+        if answer.errors.is_some() {
+            return Err(Failure::GraphQl);
+        }
+        serde_json::from_value(answer.data).map_err(|_| Failure::Malformed)
+    }
+
+    /// `query`의 `node(id: $id)`. ID가 없거나 종류가 질의와 다르면 `Malformed`다.
+    pub(super) fn node<T: DeserializeOwned>(
+        &self,
+        operation: &str,
+        query: &str,
+        id: &str,
+    ) -> Result<T, Failure> {
+        let found: Lookup<T> = self.graphql(operation, query, &json!({ "id": id }))?;
+        Ok(found.node)
     }
 
     /// 브랜치가 지금 가리키는 커밋.
@@ -257,6 +283,35 @@ impl<'a> Post<'a> {
 
     fn reference(&self, number: u64) -> String {
         format!("{}#{number}", self.repo)
+    }
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    #[serde(default)]
+    data: Value,
+    errors: Option<IgnoredAny>,
+}
+
+#[derive(Deserialize)]
+struct Lookup<T> {
+    node: T,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Repository {
+    name_with_owner: String,
+}
+
+impl Repository {
+    /// 다음 요청의 주소에 들어가므로 형식을 확인한 이름.
+    pub(super) fn name(self) -> Result<String, Failure> {
+        if is_repo(&self.name_with_owner) {
+            Ok(self.name_with_owner)
+        } else {
+            Err(Failure::Malformed)
+        }
     }
 }
 

@@ -53,7 +53,7 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
 | `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), 되돌릴 원래 실행 찾기(`origin.rs`), 차단 목록 파일(`blocklist.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
-| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`), IP 차단(`block_ip.rs`), 차단 해제(`unblock_ip.rs`), 음소거 해제(`unmute_alert.rs`), 배포 되돌리기(`rollback_deploy.rs`). 이름 목록은 `handlers.txt` | 있음 |
+| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`), IP 차단(`block_ip.rs`), 차단 해제(`unblock_ip.rs`), 음소거 해제(`unmute_alert.rs`), 배포 되돌리기(`rollback_deploy.rs`), 이슈 닫기(`close_issue.rs`), 리뷰 철회(`dismiss_review_comment.rs`). 이름 목록은 `handlers.txt` | 있음 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
@@ -539,7 +539,7 @@ paths = ["docs/", "README.md"]
 | `open_pr` | 0~64개. `(repo, base)`가 겹치지 않음 |
 | `open_pr.paths` | 1~64개. `/`로 끝나면 그 아래 전부, 아니면 파일 하나 |
 
-- `exec.github`가 없으면 두 핸들러와 「승격 핸들러」를 만들지 않음. 허용 목록에 적은 액션의 핸들러가 없으면 `handler_missing`
+- `exec.github`가 없으면 두 핸들러와 「승격 핸들러」, 「되돌리기 핸들러」의 GitHub 액션 셋을 만들지 않음. 허용 목록에 적은 액션의 핸들러가 없으면 `handler_missing`
 - `open_pr`이 바꾸는 경로는 `[A-Za-z0-9._/-]` 255바이트 이하. `.`으로 시작하는 조각(`.github/` 등)과 `CODEOWNERS`는 `paths`와 관계없이 거부
 - `changes` 첨부는 공백 없는 `{"files":[{"path":"...","content":"..."}]}`. 파일 1~20개를 경로 순으로 적고 내용은 파일 전체. 삭제, 이름 바꾸기, 실행 권한, 심볼릭 링크는 표현할 수 없음
 - 두 핸들러는 본문 끝에 `<!-- bot-guard proposal_id=<값> -->`를 붙이고 되읽을 때 이 표식으로 찾음. 작성자, 제목, 본문 해시(이슈는 라벨, PR은 기준 브랜치와 첫 커밋의 파일 내용까지)가 승인 내용과 다르면 실패로 기록함. 라벨 이름도 대소문자까지 비교하므로 GitHub에 저장된 표기로 승인함
@@ -549,9 +549,10 @@ paths = ["docs/", "README.md"]
 
 | 액션 | 권한 |
 |---|---|
-| `create_issue` | Issues 쓰기 |
+| `create_issue`, `close_issue` | Issues 쓰기 |
 | `open_pr` | Contents 쓰기, Pull requests 쓰기 |
 | `promote_deploy`, `rollback_deploy` | 설정 저장소의 Contents 쓰기 |
+| `dismiss_review_comment` | Pull requests 쓰기. 이 권한으로 남의 리뷰를 숨길 수 있는지는 확인하지 못함 |
 
 - 코드에는 PR을 합치는 호출이 없음. 기존 브랜치를 옮기는 호출은 `promote_deploy`와 `rollback_deploy`가 `exec.promote`의 브랜치에 하는 것 하나이고 `force: false`로만 보냄. Contents 쓰기 토큰 자체는 [PR을 합칠 수 있으므로](https://docs.github.com/en/rest/authentication/permissions-required-for-fine-grained-personal-access-tokens) 대상 저장소의 ruleset(기본 브랜치 직접 push 금지, 리뷰 필수, 봇 계정 예외 없음)이 필요함(#9)
 
@@ -660,18 +661,31 @@ file = "/var/lib/bot-guard/edge-1-blocklist.json"
 
 ### 되돌리기 핸들러
 
-이 실행기가 성공시킨 실행의 결과만 되돌린다. 계약은 `docs/design/v0.1-executor.md`의 #99 절.
+이 실행기가 성공시킨 실행의 결과만 되돌린다. `dismiss_review_comment`만 게시기가 올린 리뷰를 숨긴다. 계약은 `docs/design/v0.1-executor.md`의 #99 절.
 
 | 액션 | 되돌리는 실행 | 가리키는 파라미터 | 하는 일 | 설정 |
 |---|---|---|---|---|
 | `unblock_ip` | `block_ip` | `ip_block` = `ip_block:<proposal_id>` | 차단 목록에서 그 항목 하나를 뺌 | `exec.block_ip` |
 | `unmute_alert` | `mute_alert` | `mute` = `mute:<proposal_id>` | 그 음소거를 만료시킴 | `exec.alertmanager` |
 | `rollback_deploy` | `promote_deploy` | `service`, `env`와 지금 설정에 있는 digest | digest 한 줄을 그 승격 바로 앞의 값으로 바꾼 커밋을 올림 | `exec.promote` |
+| `close_issue` | `create_issue` | `issue` = `issue:<GitHub node ID>` | 이슈를 `not_planned`로 닫음 | `exec.github` |
+| `dismiss_review_comment` | 게시기의 리뷰 | `pr` = `pr:<저장소 node ID>#<번호>`, `review_id` | 리뷰 본문과 줄 댓글을 `OUTDATED`로 숨김 | `exec.dismiss_review` |
 
-- 원래 실행은 `--store`의 저장소에서 찾음. `succeeded`인 행만 쓰고, 저장한 봉투를 실행한 시각으로 다시 검증함. 저장소를 새로 만들었거나 다른 실행기가 실행한 건은 되돌리지 못함
+```toml
+[exec.dismiss_review]
+login = "example-publisher[bot]"
+```
+
+`dismiss_review.login`은 리뷰를 올린 게시기의 계정. `github.login`과 같은 형식이고 대소문자까지 비교한다. 이 절이 없으면 리뷰 철회 핸들러를 만들지 않는다.
+
+- `dismiss_review_comment`를 뺀 넷은 원래 실행을 `--store`의 저장소에서 찾음. `succeeded`인 행만 쓰고, 저장한 봉투를 실행한 시각으로 다시 검증함. 저장소를 새로 만들었거나 다른 실행기가 실행한 건은 되돌리지 못함
 - 바꾸기 직전에 대상을 다시 읽어 원래 실행이 넣은 그대로인지 봄. 사람이 고쳤거나 이미 끝났으면 거부함. 거부는 승인을 소모함(`check_failed`)
 - `rollback_deploy`는 설정 파일에 지금 있는 digest를 올린 가장 최근 승격을 원래 실행으로 봄. 승인한 digest가 그 승격 바로 앞의 값이 아니면 거부함. 커밋을 지우거나 브랜치를 뒤로 돌리지 않고 새 커밋을 얹음. 한 번 되돌린 상태에서 더 앞의 digest로 가려면 `promote_deploy`를 씀
-- `unblock_ip`와 `unmute_alert`는 대상에 새 표식을 남기지 않음. 되읽기는 원래 대상의 상태로 판정하므로, 확인과 호출 사이에 다른 사람이 같은 대상을 풀어도 성공으로 기록함
+- `close_issue`는 작성자가 `exec.github.login`이고 본문이 원래 제안의 표식으로 끝나는 열린 이슈만 닫음. 원래 승인의 `container`는 GitHub에 저장된 표기여야 찾음. `issue:<숫자>`는 Jira 이슈라 `tracker_unsupported`로 거부함
+- `dismiss_review_comment`는 게시기의 실행 기록을 이 저장소에서 볼 수 없어, 서명 전에 `review_of_pr` 규칙을 거친 정의 `e2dcb7b972a77f8c`만 받고 리뷰가 그 PR에 있는지와 작성자를 GitHub에서 확인함. 옛 정의 `1eaf00b1826a0550`은 `version_unsupported`
+- 게시기의 리뷰는 의견(`COMMENTED`)이라 GitHub의 리뷰 철회(dismissal)로 지울 수 없어 숨김. 숨긴 글은 펼쳐 볼 수 있음. 일부만 숨겨지면 실패로 기록하고, 새 승인으로 나머지를 숨길 수 있음
+- `close_issue`와 `dismiss_review_comment`는 GitHub GraphQL(`<base_url>/graphql`)도 부름
+- `rollback_deploy`를 뺀 넷은 대상에 새 표식을 남기지 않음. 되읽기는 원래 대상의 상태로 판정하므로, 확인과 호출 사이에 다른 사람이 같은 대상을 풀어도 성공으로 기록함. `close_issue`는 닫은 계정까지 비교함
 - `readback_mismatch`나 `unknown`으로 끝난 실행은 되돌리지 못함. 남은 결과는 사람이 정리함
 - 원래 실행의 `action_type_version`을 `defs/actions.json`에서 지우거나 서명 키를 폐기하면 `origin_unverifiable`. 만료까지 되돌릴 수 있어야 하면 그때까지 남겨 둠
 
@@ -687,6 +701,13 @@ file = "/var/lib/bot-guard/edge-1-blocklist.json"
 | `mute_changed`, `mute_ended` | 만든 이, 표식, 매처, 끝 시각 가운데 하나가 다름, 이미 만료됨 |
 | `promotion_changed` | 원래 승격의 커밋이 브랜치에 없거나 승인한 내용, 저장한 `external_ref`와 다름 |
 | `not_previous_digest` | 승인한 digest가 원래 승격 바로 앞의 값이 아님 |
+| `issue_format`, `tracker_unsupported` | `issue`가 위 형식이 아님, Jira 이슈임 |
+| `issue_changed`, `already_closed` | 이슈의 node ID, 작성자, 표식 가운데 하나가 다름, 이미 닫힘 |
+| `version_unsupported` | `review_of_pr` 규칙이 없는 정의로 승인함 |
+| `pr_format`, `review_id_format` | 파라미터가 위 형식이 아님 |
+| `review_author`, `review_state` | 게시기의 리뷰가 아님, 의견 리뷰가 아님 |
+| `already_hidden`, `hidden_otherwise`, `too_many_comments` | 모두 숨겨져 있음, 다른 이유로 숨긴 글이 있음, 줄 댓글이 100개를 넘음 |
+| `graphql_error` | GraphQL 응답에 `errors`가 있음. 없는 ID도 이 코드 |
 
 ### 첨부
 
@@ -860,6 +881,8 @@ cargo deny --locked check
 - 차단 목록 파일은 쓰는 도중의 전원 차단, 네트워크 파일 시스템에서 확인하지 못했다. 시계가 앞으로 크게 뛴 호스트에서 `cleanup`을 돌리면 만료 전 항목이 지워진다. 시각 동기화는 운영 호스트의 전제다
 - 차단 해제와 음소거 해제는 임시 폴더의 목록 파일과 mock 서버로 확인했다. `bot-guard exec run`으로 차단과 음소거를 실행하고 이어서 푸는 것까지 돌렸다. 실제 Alertmanager에서 만료시킨 음소거의 `endsAt`이 어떤 값으로 돌아오는지, `settle_secs`(60초)가 맞는지는 확인하지 못했다
 - 배포 되돌리기는 mock 서버로 확인했다. 실제 설정 저장소에 커밋을 올리지 않았고, 배포 도구가 되돌린 digest를 반영했는지는 보지 않는다
+- 이슈 닫기와 리뷰 철회는 mock 서버로 확인했다. GraphQL 질의는 GitHub의 공개 스키마로 문법과 필드만 검사했다. 실제 GitHub에서 실행기의 토큰으로 게시기의 리뷰를 숨길 수 있는지는 확인하지 못했다
+- `ontology`에는 게시기의 실행 기록이 아직 들어가지 않아 `review_of_pr`이 모든 제안을 거부한다. 그 기록이 들어가기 전에는 리뷰 철회 승인이 만들어지지 않는다
 - 허용 목록은 시험용 핸들러로 확인했다
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다

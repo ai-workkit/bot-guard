@@ -1,7 +1,9 @@
 //! 액션별 확인, 호출, 되읽기. 계약은 `docs/design/v0.1-executor.md`.
 
 mod block_ip;
+mod close_issue;
 mod create_issue;
+mod dismiss_review_comment;
 pub(crate) mod github;
 mod mute_alert;
 mod open_pr;
@@ -18,7 +20,9 @@ use super::{Attachments, Now, Origins};
 use crate::approval::Approval;
 use crate::config::ExecConfig;
 use block_ip::BlockIp;
+use close_issue::CloseIssue;
 use create_issue::CreateIssue;
+use dismiss_review_comment::DismissReview;
 use github::GitHub;
 use mute_alert::MuteAlert;
 use open_pr::OpenPr;
@@ -30,7 +34,9 @@ use unmute_alert::UnmuteAlert;
 /// 구현한 핸들러 이름. handlers.txt와 같다.
 pub const NAMES: &[&str] = &[
     "block_ip",
+    "close_issue",
     "create_issue",
+    "dismiss_review_comment",
     "mute_alert",
     "open_pr",
     "promote_deploy",
@@ -50,7 +56,19 @@ pub fn build(
         handlers.push(("block_ip", Box::new(BlockIp::new(block_ip, now))));
     }
     if let Some(github) = &cfg.github {
+        let handler = CloseIssue {
+            github: GitHub::new(github),
+            origins: origins.clone(),
+        };
+        handlers.push(("close_issue", Box::new(handler)));
         handlers.push(("create_issue", Box::new(CreateIssue(GitHub::new(github)))));
+        if let Some(dismiss_review) = &cfg.dismiss_review {
+            let handler = DismissReview {
+                github: GitHub::new(github),
+                publisher: dismiss_review.login.clone(),
+            };
+            handlers.push(("dismiss_review_comment", Box::new(handler)));
+        }
     }
     if let Some(alertmanager) = &cfg.alertmanager {
         let handler = MuteAlert::new(alertmanager, now);
@@ -173,7 +191,9 @@ mod tests {
             names(&cfg),
             [
                 "block_ip",
+                "close_issue",
                 "create_issue",
+                "dismiss_review_comment",
                 "open_pr",
                 "promote_deploy",
                 "rollback_deploy",
@@ -182,9 +202,16 @@ mod tests {
         );
 
         cfg.promote = None;
+        cfg.dismiss_review = None;
         assert_eq!(
             names(&cfg),
-            ["block_ip", "create_issue", "open_pr", "unblock_ip"]
+            [
+                "block_ip",
+                "close_issue",
+                "create_issue",
+                "open_pr",
+                "unblock_ip"
+            ]
         );
 
         cfg.github = None;

@@ -58,6 +58,8 @@ pub struct ExecConfig {
     pub alertmanager: Option<AlertmanagerConfig>,
     /// 이 값이나 `github`가 없으면 승격 핸들러를 만들지 않는다.
     pub promote: Option<PromoteConfig>,
+    /// 이 값이나 `github`가 없으면 리뷰 철회 핸들러를 만들지 않는다.
+    pub dismiss_review: Option<DismissReviewConfig>,
     /// 없으면 IP 차단 핸들러를 만들지 않는다.
     pub block_ip: Option<BlockIpConfig>,
 }
@@ -219,6 +221,24 @@ impl PromoteConfig {
                     reason: "duplicate",
                 });
             }
+        }
+        Ok(())
+    }
+}
+
+/// 철회할 수 있는 리뷰.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DismissReviewConfig {
+    /// 리뷰를 올린 게시기의 계정. 다른 계정의 리뷰는 철회하지 않는다.
+    pub login: String,
+}
+
+impl DismissReviewConfig {
+    fn check(&self) -> Result<(), ConfigError> {
+        if !is_login(&self.login) {
+            let field = "exec.dismiss_review.login";
+            return Err(ConfigError::BadValue { field });
         }
         Ok(())
     }
@@ -442,6 +462,7 @@ struct RawExec {
     open_pr: Vec<OpenPrEntry>,
     alertmanager: Option<AlertmanagerConfig>,
     promote: Option<PromoteConfig>,
+    dismiss_review: Option<DismissReviewConfig>,
     block_ip: Option<RawBlockIp>,
 }
 
@@ -538,6 +559,9 @@ impl TryFrom<RawExec> for ExecConfig {
         if let Some(promote) = &raw.promote {
             promote.check()?;
         }
+        if let Some(dismiss_review) = &raw.dismiss_review {
+            dismiss_review.check()?;
+        }
         let block_ip = raw.block_ip.map(|b| b.read(&raw.lists)).transpose()?;
         Ok(ExecConfig {
             allow: raw.allow,
@@ -549,6 +573,7 @@ impl TryFrom<RawExec> for ExecConfig {
             open_pr: raw.open_pr,
             alertmanager: raw.alertmanager,
             promote: raw.promote,
+            dismiss_review: raw.dismiss_review,
             block_ip,
         })
     }
@@ -1091,6 +1116,17 @@ mod tests {
                 field: "exec.open_pr"
             }
         );
+    }
+
+    #[test]
+    fn dismiss_review_table() {
+        let login = |login: &str| exec(&format!("[exec.dismiss_review]\nlogin = {login:?}\n"));
+        let good = login("example-publisher[bot]").unwrap().dismiss_review;
+        assert_eq!(good.unwrap().login, "example-publisher[bot]");
+        let field = "exec.dismiss_review.login";
+        for bad in ["", "a b", "[bot]"] {
+            assert_eq!(login(bad).unwrap_err(), ConfigError::BadValue { field });
+        }
     }
 
     #[test]
