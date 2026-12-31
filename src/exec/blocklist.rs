@@ -33,6 +33,29 @@ impl BlockEntry {
     fn is_active(&self, now: i64) -> bool {
         self.expires_at > now
     }
+
+    /// 같은 제안의 항목에서 이 값과 다른 필드의 이름.
+    pub fn differs(&self, found: &BlockEntry) -> Option<&'static str> {
+        if found.cidr != self.cidr {
+            Some("cidr")
+        } else if found.expires_at != self.expires_at {
+            Some("expires_at")
+        } else {
+            None
+        }
+    }
+
+    /// 목록에 이 항목이 그대로 있는지. 아니면 거부 코드를 돌려준다.
+    pub fn find_in(&self, entries: &[BlockEntry]) -> Result<usize, &'static str> {
+        let at = entries
+            .iter()
+            .position(|e| e.proposal_id == self.proposal_id)
+            .ok_or("not_blocked")?;
+        match self.differs(&entries[at]) {
+            None => Ok(at),
+            Some(_) => Err("block_changed"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +90,8 @@ pub trait Blocklist: Send + Sync {
     fn list(&self) -> Result<Vec<BlockEntry>, BlocklistError>;
     /// 만료 전인 항목과 겹치면 넣지 않는다. 있던 항목은 바꾸지 않는다.
     fn add(&self, entry: &BlockEntry, now: i64) -> Result<(), ExecuteError>;
+    /// 세 값이 모두 같은 항목 하나만 지운다.
+    fn remove(&self, entry: &BlockEntry) -> Result<(), ExecuteError>;
     /// 만료된 항목만 지우고 지운 것을 돌려준다.
     fn remove_expired(&self, now: i64) -> Result<Vec<BlockEntry>, BlocklistError>;
 }
@@ -253,6 +278,18 @@ impl Blocklist for FileBlocklist {
             .map_err(|_| ExecuteError::Unclear("blocklist_sync".into()))
     }
 
+    fn remove(&self, entry: &BlockEntry) -> Result<(), ExecuteError> {
+        let refuse = |code: &str| ExecuteError::NotApplied(code.into());
+        let failed = |e: BlocklistError| refuse(e.code());
+        let _lock = self.lock().map_err(failed)?;
+        let (mut entries, meta) = self.read().map_err(failed)?;
+        let at = entry.find_in(&entries).map_err(refuse)?;
+        entries.remove(at);
+        self.replace(entries, &meta).map_err(failed)?;
+        self.sync_dir()
+            .map_err(|_| ExecuteError::Unclear("blocklist_sync".into()))
+    }
+
     fn remove_expired(&self, now: i64) -> Result<Vec<BlockEntry>, BlocklistError> {
         let _lock = self.lock()?;
         let (entries, meta) = self.read()?;
@@ -416,6 +453,38 @@ mod tests {
         assert_eq!(fs::metadata(dir.path()).unwrap().ino(), inode);
     }
 
+    #[test]
+    fn remove_takes_only_the_same_entry() {
+        let kept = entry("198.51.100.1/32", NOW + 9, "kept");
+        let gone = entry("198.51.100.2/32", NOW + 9, "gone");
+        let dir = Dir::new("remove", &file_of(&[kept.clone(), gone.clone()]));
+        let refused = |code: &str| Err(ExecuteError::NotApplied(code.into()));
+        for (wrong, want) in [
+            (
+                entry("198.51.100.1/32", NOW + 9, "gone"),
+                refused("block_changed"),
+            ),
+            (
+                entry("198.51.100.2/32", NOW + 8, "gone"),
+                refused("block_changed"),
+            ),
+            (
+                entry("198.51.100.2/32", NOW + 9, "other"),
+                refused("not_blocked"),
+            ),
+        ] {
+            assert_eq!(dir.list().remove(&wrong), want, "{wrong:?}");
+        }
+        assert_eq!(dir.list().list().unwrap(), [kept.clone(), gone.clone()]);
+
+        assert_eq!(dir.list().remove(&gone), Ok(()));
+        assert_eq!(dir.list().list().unwrap(), [kept]);
+        assert_eq!(dir.list().remove(&gone), refused("not_blocked"));
+        dir.write("{");
+        assert_eq!(dir.list().remove(&gone), refused("blocklist_malformed"));
+        assert_eq!(dir.text(), "{");
+    }
+
     /// 지웠다고 답하고 목록이 다른 `Blocklist`.
     struct Lying {
         before: Vec<BlockEntry>,
@@ -429,6 +498,9 @@ mod tests {
             Ok(if removed { &self.after } else { &self.before }.clone())
         }
         fn add(&self, _: &BlockEntry, _: i64) -> Result<(), ExecuteError> {
+            unreachable!()
+        }
+        fn remove(&self, _: &BlockEntry) -> Result<(), ExecuteError> {
             unreachable!()
         }
         fn remove_expired(&self, _: i64) -> Result<Vec<BlockEntry>, BlocklistError> {

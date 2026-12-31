@@ -117,6 +117,12 @@ impl Api {
         parse(&self.call(method, path, self.accept, body.to_string(), expect)?)
     }
 
+    /// 지우는 호출. 200 응답의 본문은 비어 있을 수 있어 읽지 않는다.
+    pub(super) fn delete(&self, path: &str) -> Result<(), Failure> {
+        self.call(Method::DELETE, path, self.accept, (), 200)?;
+        Ok(())
+    }
+
     fn call(
         &self,
         method: Method,

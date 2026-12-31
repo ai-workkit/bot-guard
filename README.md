@@ -51,9 +51,9 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 | `scripts/pins.sh` | `defs/actions.json`, `testdata/bot-record/span-keys.json` 생성과 대조(`--check`) | 있음 |
 | `testdata/bot-record/` | 고정한 `bot-record` 커밋과 그 스키마의 속성 이름 | 있음 |
 | `testdata/approval/v2/vectors.json` | `bot-approval#12`와 공유하는 테스트 벡터(원본) | 있음 |
-| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), 차단 목록 파일(`blocklist.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
+| `src/exec/` | 승인 1회 실행 저장소, 재시작 처리, 허용 목록(`allow.rs`), 공통 기록(`record.rs`), HTTP 클라이언트와 오류 분류(`http.rs`), 첨부 확인(`attachments.rs`), 되돌릴 원래 실행 찾기(`origin.rs`), 차단 목록 파일(`blocklist.rs`), `bot-guard exec` 명령(`cli.rs`) | 있음 |
 | `migrations/` | 실행 저장소 SQLite 스키마 | 있음 |
-| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`), IP 차단(`block_ip.rs`). 이름 목록은 `handlers.txt` | 있음 |
+| `src/exec/handlers/` | 핸들러 trait, 이슈 생성(`create_issue.rs`), PR 열기(`open_pr.rs`), 알림 음소거(`mute_alert.rs`), 배포 승격(`promote_deploy.rs`), IP 차단(`block_ip.rs`), 차단 해제(`unblock_ip.rs`), 음소거 해제(`unmute_alert.rs`). 이름 목록은 `handlers.txt` | 있음 |
 | `src/sandbox/`, `src/main.rs` | `bot-guard run`, 정책 해석과 검사, srt 백엔드 | 있음 |
 | `testdata/sandbox/` | 정책 예시, 테스트용 가짜 srt | 있음 |
 | `scripts/sandbox-escape.sh` | srt를 직접 부르는 탈출 시험 | 있음 |
@@ -658,6 +658,32 @@ file = "/var/lib/bot-guard/edge-1-blocklist.json"
 - `unknown`인 차단이 남아 있는 동안 그 게이트웨이의 `name`과 `file`을 바꾸지 않음. 되읽기가 지금 설정의 파일을 봄
 - 만료된 항목은 `bot-guard exec cleanup`이 지움. 운영 호스트의 타이머로 주기 실행함
 
+### 되돌리기 핸들러
+
+이 실행기가 성공시킨 실행의 결과만 되돌린다. 계약은 `docs/design/v0.1-executor.md`의 #99 절.
+
+| 액션 | 되돌리는 실행 | 가리키는 파라미터 | 하는 일 | 설정 |
+|---|---|---|---|---|
+| `unblock_ip` | `block_ip` | `ip_block` = `ip_block:<proposal_id>` | 차단 목록에서 그 항목 하나를 뺌 | `exec.block_ip` |
+| `unmute_alert` | `mute_alert` | `mute` = `mute:<proposal_id>` | 그 음소거를 만료시킴 | `exec.alertmanager` |
+
+- 원래 실행은 `--store`의 저장소에서 찾음. `succeeded`인 행만 쓰고, 저장한 봉투를 실행한 시각으로 다시 검증함. 저장소를 새로 만들었거나 다른 실행기가 실행한 건은 되돌리지 못함
+- 바꾸기 직전에 대상을 다시 읽어 원래 실행이 넣은 그대로인지 봄. 사람이 고쳤거나 이미 끝났으면 거부함. 거부는 승인을 소모함(`check_failed`)
+- 되돌리기는 대상에 새 표식을 남기지 않음. 되읽기는 원래 대상의 상태로 판정하므로, 확인과 호출 사이에 다른 사람이 같은 대상을 풀어도 성공으로 기록함
+- `readback_mismatch`나 `unknown`으로 끝난 실행은 되돌리지 못함. 남은 결과는 사람이 정리함
+- 원래 실행의 `action_type_version`을 `defs/actions.json`에서 지우거나 서명 키를 폐기하면 `origin_unverifiable`. 만료까지 되돌릴 수 있어야 하면 그때까지 남겨 둠
+
+| 거부 코드 | 경우 |
+|---|---|
+| `ip_block_format`, `mute_format` | 파라미터가 위 형식이 아님 |
+| `origin_not_found` | 성공한 원래 실행이 저장소에 없음 |
+| `origin_unverifiable` | 저장한 봉투를 검증하지 못하거나 저장소의 열과 다름 |
+| `origin_unreadable` | 저장소를 읽지 못함 |
+| `origin_ref` | 저장한 `external_ref`가 비었거나 원래 승인이 가리키는 자리와 다름 |
+| `other_alert` | `mute`가 `alert`에 건 음소거가 아님 |
+| `not_blocked`, `block_changed`, `block_ended` | 목록에 항목이 없음, 대역이나 만료 시각이 다름, 만료됨 |
+| `mute_changed`, `mute_ended` | 만든 이, 표식, 매처, 끝 시각 가운데 하나가 다름, 이미 만료됨 |
+
 ### 첨부
 
 허용 목록을 지난 승인은 선점하기 전에 첨부를 승인 문서의 이름, 크기, SHA-256과 비교한다. 계약은 `docs/design/v0.1-executor.md`의 #25 절.
@@ -828,6 +854,7 @@ cargo deny --locked check
 - 음소거 핸들러는 매처가 `alert` 객체와 같은 규칙인지 보지 않는다. 제안과 서명 단계의 규칙이 맡는다
 - IP 차단 핸들러와 `exec cleanup`은 임시 폴더의 목록 파일로 확인했다. 게이트웨이가 이 파일을 읽어 실제로 막는지, `expires_at`을 스스로 지키는지는 확인하지 못했다(게이트웨이가 정해지지 않음, `ops-board#18`). 게이트웨이가 만료를 지키지 않으면 `cleanup`이 멈춘 동안 차단이 남는다
 - 차단 목록 파일은 쓰는 도중의 전원 차단, 네트워크 파일 시스템에서 확인하지 못했다. 시계가 앞으로 크게 뛴 호스트에서 `cleanup`을 돌리면 만료 전 항목이 지워진다. 시각 동기화는 운영 호스트의 전제다
+- 차단 해제와 음소거 해제는 임시 폴더의 목록 파일과 mock 서버로 확인했다. `bot-guard exec run`으로 차단과 음소거를 실행하고 이어서 푸는 것까지 돌렸다. 실제 Alertmanager에서 만료시킨 음소거의 `endsAt`이 어떤 값으로 돌아오는지, `settle_secs`(60초)가 맞는지는 확인하지 못했다
 - 허용 목록은 시험용 핸들러로 확인했다
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다

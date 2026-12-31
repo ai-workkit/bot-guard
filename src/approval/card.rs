@@ -55,7 +55,7 @@ impl fmt::Display for DefError {
 impl std::error::Error for DefError {}
 
 /// 검사를 통과한 정의만 담는다. 키는 `(action, version)`.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ActionDefs(BTreeMap<String, BTreeMap<String, ActionDef>>);
 
 impl ActionDefs {

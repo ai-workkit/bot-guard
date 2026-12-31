@@ -25,15 +25,15 @@ const MIN_LEFT_SECS: i64 = 60;
 const START_SKEW_SECS: i64 = 60;
 
 pub(super) struct MuteAlert {
-    api: Api,
+    pub(super) api: Api,
     now: Now,
 }
 
 /// 승인 문서만으로 정해지는 음소거. 재시작 뒤에도 같은 값이 나온다.
-struct Mute<'a> {
+pub(super) struct Mute<'a> {
     /// 라벨과 값. 모두 등호 매처다.
     matchers: BTreeMap<&'a str, &'a str>,
-    ends_at: Timestamp,
+    pub(super) ends_at: Timestamp,
     reason: &'a str,
     marker: String,
 }
@@ -57,7 +57,7 @@ fn matcher(s: &str) -> Result<(&str, &str), &'static str> {
 }
 
 impl<'a> Mute<'a> {
-    fn read(approval: &'a Approval) -> Result<Mute<'a>, &'static str> {
+    pub(super) fn read(approval: &'a Approval) -> Result<Mute<'a>, &'static str> {
         let id = &approval.proposal_id;
         // 표식을 줄 하나로 비교하므로 줄바꿈이 들어가면 안 된다
         if !(1..=128).contains(&id.len())
@@ -114,7 +114,13 @@ impl<'a> Mute<'a> {
         })
     }
 
-    fn matchers_match(&self, actual: &[Matcher]) -> bool {
+    /// 이 제안으로 넣은 음소거인지.
+    pub(super) fn wrote(&self, silence: &Silence) -> bool {
+        silence.created_by == CREATED_BY
+            && silence.comment.rsplit('\n').next() == Some(&self.marker)
+    }
+
+    pub(super) fn matchers_match(&self, actual: &[Matcher]) -> bool {
         let mut actual: Vec<_> = actual
             .iter()
             .map(|m| (m.name.as_str(), m.value.as_str(), m.is_regex, m.is_equal))
@@ -127,24 +133,24 @@ impl<'a> Mute<'a> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Silence {
+pub(super) struct Silence {
     id: String,
-    status: Status,
-    matchers: Vec<Matcher>,
+    pub(super) status: Status,
+    pub(super) matchers: Vec<Matcher>,
     starts_at: String,
-    ends_at: String,
+    pub(super) ends_at: String,
     created_by: String,
     comment: String,
 }
 
 #[derive(Deserialize)]
-struct Status {
-    state: State,
+pub(super) struct Status {
+    pub(super) state: State,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-enum State {
+pub(super) enum State {
     Pending,
     Active,
     Expired,
@@ -152,7 +158,7 @@ enum State {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Matcher {
+pub(super) struct Matcher {
     name: String,
     value: String,
     is_regex: bool,
@@ -166,7 +172,7 @@ fn equal() -> bool {
 }
 
 /// `8-4-4-4-12` 자리의 16진.
-fn is_uuid(s: &str) -> bool {
+pub(super) fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
@@ -196,11 +202,7 @@ impl MuteAlert {
         let silences: Vec<Silence> = self.api.get(SILENCES)?;
         let now = (self.now)();
         let ended = now >= mute.ends_at.as_second();
-        let found: Vec<&Silence> = silences
-            .iter()
-            .filter(|s| s.created_by == CREATED_BY)
-            .filter(|s| s.comment.rsplit('\n').next() == Some(&mute.marker))
-            .collect();
+        let found: Vec<&Silence> = silences.iter().filter(|s| mute.wrote(s)).collect();
         let Some(silence) = found.iter().min_by_key(|s| &s.id) else {
             // 만료된 음소거는 보관 기간이 지나면 지워진다
             return if ended {

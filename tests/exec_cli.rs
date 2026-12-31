@@ -15,7 +15,7 @@ use bot_guard::exec::create_store;
 use exec_support::{declared, nonce, sealed};
 use jiff::Timestamp;
 use serde_json::{Value, json};
-use wiremock::matchers::{any, path};
+use wiremock::matchers::{any, path, path_regex};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
 const BIN: &str = env!("CARGO_BIN_EXE_bot-guard");
@@ -91,6 +91,21 @@ fn answer_silences(alerts: &Mutex<Alertmanager>, request: &Request) -> ResponseT
     ResponseTemplate::new(200).set_body_json(json!({ "silenceID": id }))
 }
 
+/// 음소거 하나를 읽거나 만료시키는 경로. 넣은 음소거가 하나라고 본다.
+fn answer_silence(alerts: &Mutex<Alertmanager>, request: &Request) -> ResponseTemplate {
+    let mut alerts = alerts.lock().unwrap();
+    let silence = alerts.silences.first_mut().unwrap();
+    let id = silence["id"].as_str().unwrap();
+    assert_eq!(request.url.path(), format!("/api/v2/silence/{id}"));
+    if request.method.as_str() == "GET" {
+        return ResponseTemplate::new(200).set_body_json(silence);
+    }
+    assert_eq!(request.method.as_str(), "DELETE");
+    silence["status"]["state"] = "expired".into();
+    silence["endsAt"] = Timestamp::now().to_string().into();
+    ResponseTemplate::new(200)
+}
+
 struct Setup {
     github: Arc<Mutex<GitHub>>,
     alerts: Arc<Mutex<Alertmanager>>,
@@ -121,6 +136,10 @@ impl Setup {
         // 먼저 등록한 쪽이 먼저 맞는다
         let silences = Mock::given(path("/api/v2/silences")).respond_with(respond);
         runtime.block_on(server.register(silences));
+        let state = alerts.clone();
+        let respond = move |request: &Request| answer_silence(&state, request);
+        let silence = Mock::given(path_regex("^/api/v2/silence/")).respond_with(respond);
+        runtime.block_on(server.register(silence));
         let state = github.clone();
         let respond = move |request: &Request| answer(&state, request);
         runtime.block_on(server.register(Mock::given(any()).respond_with(respond)));
@@ -266,6 +285,28 @@ fn block_envelope(id: char, cidr: &str) -> Vec<u8> {
         "attachments": [], "approvers": ["alice", "bob"],
     });
     approved(id, "test", action)
+}
+
+fn unmute_envelope(id: char, alert: &str, mute: &str) -> Vec<u8> {
+    let action = json!({
+        "action": "unmute_alert", "target": alert, "action_type_version": "096bbde2c5bc3eec",
+        "params": { "alert": alert, "mute": mute }, "attachments": [],
+    });
+    approved(id, "test", action)
+}
+
+fn unblock_envelope(id: char, ip_block: &str) -> Vec<u8> {
+    let action = json!({
+        "action": "unblock_ip", "target": ip_block, "action_type_version": "a85fe978a9feedc4",
+        "params": { "ip_block": ip_block, "cause": "false_positive" }, "attachments": [],
+    });
+    approved(id, "test", action)
+}
+
+fn allow(action: &str, version: &str, approvals: usize) -> String {
+    format!(
+        "\n[[exec.allow]]\naction = \"{action}\"\nversion = \"{version}\"\ntargets = [\"*\"]\napprovals = {approvals}\n"
+    )
 }
 
 /// `action`에 나머지 필드를 채워 서명한 봉투.
@@ -739,6 +780,71 @@ fn block_survives_cleanup() {
     assert_eq!(refused(&run('c', "10.0.0.0/24")), "not_allowed");
     assert_eq!(code(&setup.exec(CLEANUP)), 0);
     assert_eq!(read_json(&list), blocked);
+}
+
+/// 이 저장소가 성공시킨 차단만 풀고, 한 번 푼 차단과 다른 제안의 차단은 거부한다.
+#[test]
+fn unblock_reverts_only_stored_block() {
+    let setup = Setup::new("unblock");
+    let config = setup.config()
+        + &allow("block_ip", "ab81c8a3d1eec975", 2)
+        + &allow("unblock_ip", "a85fe978a9feedc4", 1);
+    std::fs::write(setup.path("guard.toml"), config).unwrap();
+    let list = setup.path("edge-1.json");
+    let foreign = ("203.0.114.9/32", now() + 3600, "prop-x");
+    std::fs::write(&list, blocklist(&[foreign]).to_string()).unwrap();
+    let run = |envelope: Vec<u8>| {
+        std::fs::write(setup.path("envelope.json"), envelope).unwrap();
+        setup.exec(RUN_MUTE)
+    };
+    assert_eq!(code(&run(block_envelope('a', "198.51.100.7/32"))), 0);
+    assert_eq!(read_json(&list)["entries"].as_array().unwrap().len(), 2);
+
+    // 목록에 있어도 이 저장소가 실행한 차단이 아니면 풀지 않는다
+    let output = run(unblock_envelope('b', "ip_block:prop-x"));
+    assert_eq!(code(&output), 1, "{output:?}");
+    assert_eq!(records(&output)[0]["bot.category"], "check_failed");
+    assert_eq!(read_json(&list)["entries"].as_array().unwrap().len(), 2);
+
+    let output = run(unblock_envelope('c', "ip_block:prop-a"));
+    assert_eq!(code(&output), 0, "{output:?}");
+    let record = &records(&output)[0];
+    assert_eq!(record["bot.execution_status"], "success");
+    assert_eq!(record["bot.external_ref"], "edge-1/198.51.100.7/32");
+    assert_eq!(read_json(&list), blocklist(&[foreign]));
+
+    let output = run(unblock_envelope('d', "ip_block:prop-a"));
+    assert_eq!(code(&output), 1, "{output:?}");
+    assert_eq!(records(&output)[0]["bot.category"], "check_failed");
+}
+
+#[test]
+fn unmute_reverts_only_stored_silence() {
+    let setup = Setup::new("unmute");
+    let config = setup.config() + &allow("unmute_alert", "096bbde2c5bc3eec", 1);
+    std::fs::write(setup.path("guard.toml"), config).unwrap();
+    let run = |envelope: Vec<u8>| {
+        std::fs::write(setup.path("envelope.json"), envelope).unwrap();
+        setup.exec(RUN_MUTE)
+    };
+    assert_eq!(code(&run(mute_envelope('a', "test"))), 0);
+    let before = setup.requests();
+    for (id, alert, mute) in [
+        ('b', "alert:1", "mute:prop-x"),
+        ('c', "alert:2", "mute:prop-a"),
+    ] {
+        let output = run(unmute_envelope(id, alert, mute));
+        assert_eq!(code(&output), 1, "{output:?}");
+        assert_eq!(records(&output)[0]["bot.category"], "check_failed");
+    }
+    assert_eq!(setup.requests(), before);
+
+    let output = run(unmute_envelope('d', "alert:1", "mute:prop-a"));
+    assert_eq!(code(&output), 0, "{output:?}");
+    let want = "silence:0f5e8a1c-1b2d-4c3e-9f40-a1b2c3d4e5f6";
+    assert_eq!(records(&output)[0]["bot.external_ref"], want);
+    let output = run(unmute_envelope('e', "alert:1", "mute:prop-a"));
+    assert_eq!(code(&output), 1, "{output:?}");
 }
 
 #[test]

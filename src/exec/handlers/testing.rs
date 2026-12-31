@@ -13,8 +13,8 @@ use super::github::sha256_hex;
 use super::{Handler, build};
 use crate::approval::{Approval, Attachment};
 use crate::config::GuardConfig;
-use crate::exec::Now;
 use crate::exec::verdict::{State, judge};
+use crate::exec::{Now, Origin, Origins};
 
 pub(crate) const TOKEN: &str = "ghs_FAKEFAKEFAKEFAKE";
 pub(crate) const LOGIN: &str = "example-bot";
@@ -120,7 +120,7 @@ impl Mock {
         );
         let cfg = GuardConfig::from_toml_str(&toml).unwrap().exec.unwrap();
         let now: Now = Arc::new(|| APPROVED_AT + 10);
-        let mut handlers = build(&cfg, &now).into_iter();
+        let mut handlers = build(&cfg, &now, &no_origins()).into_iter();
         handlers.find(|(n, _)| *n == name).unwrap().1
     }
 }
@@ -129,6 +129,31 @@ impl Drop for Mock {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.dir).unwrap();
     }
+}
+
+/// 메모리에 둔 원래 실행. 성공한 건만 넣는다.
+pub(crate) struct KnownOrigins(Vec<Origin>);
+
+impl Origins for KnownOrigins {
+    fn by_proposal(&self, action: &str, proposal_id: &str) -> Result<Origin, &'static str> {
+        let mut origins = self.0.iter();
+        origins
+            .find(|o| o.approval.action == action && o.approval.proposal_id == proposal_id)
+            .cloned()
+            .ok_or("origin_not_found")
+    }
+}
+
+pub(crate) fn origins(known: &[(&Approval, &str)]) -> Arc<dyn Origins> {
+    let origin = |(approval, external_ref): &(&Approval, &str)| Origin {
+        approval: (*approval).clone(),
+        external_ref: (*external_ref).into(),
+    };
+    Arc::new(KnownOrigins(known.iter().map(origin).collect()))
+}
+
+pub(crate) fn no_origins() -> Arc<dyn Origins> {
+    origins(&[])
 }
 
 /// 호출 시작 뒤 `waited`초에 되읽었을 때 아직 안 보이면 실패로 확정하지 않는다.

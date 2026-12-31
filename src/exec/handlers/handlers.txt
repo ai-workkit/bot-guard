@@ -3,3 +3,5 @@ create_issue
 mute_alert
 open_pr
 promote_deploy
+unblock_ip
+unmute_alert
