@@ -8,6 +8,61 @@ ai-workkit에서 변경 권한 토큰을 쥐는 유일한 저장소다. 구성�
 
 다른 ai-workkit 저장소보다 작게 유지하고 리뷰를 더 엄하게 한다.
 
+## 구조와 기술
+
+<!-- archdeck:figure -->
+<a href="README-diagrams/bot-guard-tech.svg#gh-light-mode-only"><img alt="bot-guard의 구조와 기술" src="README-diagrams/bot-guard-tech.svg"></a><a href="README-diagrams/bot-guard-tech.dark.svg#gh-dark-mode-only" style="display:none"><img alt="bot-guard의 구조와 기술" src="README-diagrams/bot-guard-tech.dark.svg"></a>
+
+<details><summary>dg</summary>
+
+```dg
+fig bot-guard-tech "bot-guard의 구조와 기술" box=row
+cols a b c d
+rows r1 r2 r3 r4
+node approval "bot-approval" "서명한 승인 문서" icon=approve col=a row=r1
+node verify "승인 검증" "ed25519-dalek, sha2" icon=key col=b row=r1
+node exec "실행기" "Rust, ureq(rustls)" icon=server col=c row=r1
+node target "변경 대상" "GitHub, Alertmanager, 파일" icon=org col=d row=r1
+node store "1회 실행 저장소" "SQLite(rusqlite)" icon=storage col=c row=r2
+node record "공통 기록" "bot-record 형식의 JSON" icon=file col=d row=r2
+node run "샌드박스 런처" "srt, bubblewrap, Seatbelt" icon=platform col=a row=r3
+node agent "AI 에이전트" "토큰 없이 실행" icon=agent col=b row=r3
+node mcp "MCP 서버" "bot-guard mcp, stdio" icon=plane col=b row=r4
+node proxy "도구 프록시" "std::net, httparse, ureq" icon=gateway col=c row=r4
+node read "읽는 곳" "GitHub, 온톨로지 API" icon=org col=d row=r4
+zone box "샌드박스" : agent mcp
+approval -> verify "JSON 파일" k=ctrl
+verify -> exec
+exec -> target "HTTPS" k=ctrl
+exec -> store "SQL"
+exec -> record "JSON 한 줄"
+run -> agent "프로세스"
+agent -> mcp "MCP" k=sync
+mcp -> proxy "HTTP" k=sync
+proxy -> read "HTTPS" k=ctrl
+legend line sync "요청과 응답"
+legend line data "실행과 저장"
+legend line ctrl "운영 전"
+```
+
+</details>
+<!-- /archdeck:figure -->
+
+- 실행기는 서명, 만료, 허용 목록, 1회 실행을 확인하고 실행한 뒤 변경 대상을 다시 읽어 결과를 정한다
+- 「운영 전」은 코드는 있지만 실제 토큰과 연결로 돌려 보지 않은 길이다. 승인 문서를 폴더에서 가져와 실행기에 넘기는 쪽은 아직 없다
+
+| 무엇 | 기술 | 쓰는 곳 |
+|---|---|---|
+| 언어 | Rust(edition 2024), 실행 파일 하나 | 전체 |
+| 승인 검증 | `ed25519-dalek`, `sha2`, `base64` | `src/approval/` |
+| 1회 실행 저장소 | SQLite(`rusqlite`, 번들) | `src/exec/store.rs`, `migrations/` |
+| 나가는 HTTP | `ureq`와 `rustls`. 비동기 런타임은 쓰지 않음 | `src/exec/http.rs`, `src/proxy/call.rs` |
+| 받는 HTTP | 표준 라이브러리의 TCP·유닉스 소켓, `httparse` | `src/proxy/` |
+| 에이전트 격리 | `@anthropic-ai/sandbox-runtime`(srt, Node). Linux는 bubblewrap과 seccomp, macOS는 Seatbelt | `src/sandbox/` |
+| 설정과 정책 | TOML(`toml`, `serde`) | `guard.toml`, 정책 파일, 프록시 설정 |
+| 온톨로지 요청 서명 | HMAC-SHA256(`hmac`) | `src/reqauth.rs` |
+| 테스트와 의존성 검사 | `proptest`, `wiremock`, cargo-deny | `tests/`, `deny.toml` |
+
 ## 언어
 
 Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해당한다.
@@ -21,18 +76,6 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 - 승인 판단(승인자 재확인, 자기 승인 금지, N인 승인, SHA 고정, 만료 설정). `bot-approval`이 하고 결과에 서명한다. bot-guard는 서명과 만료, 승인자 수만 다시 확인한다
 - 탐지, 분류, 요약 같은 판정. 각 봇 저장소가 한다
 - 모델 호출. 이 저장소 프로세스는 모델을 부르지 않는다
-
-## 흐름
-
-```text
-봇(제안만) ── record.ProposedAction ──▶ bot-approval(사람 버튼, 승인 규칙, 서명)
-                                              │ 서명된 승인 문서
-                                              ▼
-                                     bot-guard 실행기(서명·만료·허용 목록·1회 실행 확인)
-                                              │ 좁힌 토큰
-                                              ▼
-                                     GitHub·설정 저장소·차단 목록 ── readback ──▶ 공통 기록
-```
 
 ## 폴더
 
