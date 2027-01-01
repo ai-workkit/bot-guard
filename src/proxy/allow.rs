@@ -1,10 +1,12 @@
-//! 도구가 부를 수 있는 GET 경로의 표와 보내기 직전의 대조. 설정 파일로 행을 늘릴 수 없다.
+//! 도구가 부를 수 있는 경로의 표와 보내기 직전의 대조. 설정 파일로 행을 늘릴 수 없다.
 //! 계약은 `docs/design/v0.3-proxy.md`의 #17 절.
 
 use std::collections::BTreeSet;
 
 pub(super) const RAW: &str = "application/vnd.github.raw+json";
 const MAX_TARGET_BYTES: usize = 4096;
+/// 온톨로지가 검색에 쓰고 저장된 질의에는 쓰지 못하게 막은 이름.
+const SEARCH: &str = "search";
 
 #[derive(Debug)]
 pub(super) struct Endpoint {
@@ -13,6 +15,8 @@ pub(super) struct Endpoint {
     pub(super) query: Option<&'static [&'static str]>,
     /// 파일 원문이 아닌 응답을 버린다. 폴더 응답의 `download_url`에는 다른 토큰이 들어 있다.
     pub(super) raw_only: bool,
+    /// GET 대신 인자를 JSON 본문에 담은 POST로 보낸다. 상태를 바꾸지 않는 조회에만 쓴다.
+    pub(super) post: bool,
 }
 
 const fn plain(template: &'static str, query: &'static [&'static str]) -> Endpoint {
@@ -20,12 +24,13 @@ const fn plain(template: &'static str, query: &'static [&'static str]) -> Endpoi
         template,
         query: Some(query),
         raw_only: false,
+        post: false,
     }
 }
 
 const PAGE: &[&str] = &["per_page", "page"];
 
-pub(super) const ENDPOINTS: [Endpoint; 9] = [
+pub(super) const ENDPOINTS: [Endpoint; 10] = [
     plain("/repos/{repo}/issues/{number}", &[]),
     plain("/repos/{repo}/issues/{number}/comments", PAGE),
     plain("/repos/{repo}/pulls/{number}", &[]),
@@ -36,12 +41,21 @@ pub(super) const ENDPOINTS: [Endpoint; 9] = [
         template: "/repos/{repo}/contents/{path}",
         query: Some(&["ref"]),
         raw_only: true,
+        post: false,
     },
     plain("/repos/{repo}/git/trees/{ref}", &["recursive"]),
     Endpoint {
         template: "/v1/queries/{query}",
         query: None,
         raw_only: false,
+        post: false,
+    },
+    // 찾는 말을 주소에 두면 가는 길의 접근 로그에 남는다
+    Endpoint {
+        template: "/v1/queries/search",
+        query: Some(&[]),
+        raw_only: false,
+        post: true,
     },
 ];
 
@@ -123,9 +137,9 @@ fn is_number(part: &str) -> bool {
     !part.starts_with('0') && part.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `^[a-z][a-z0-9-]{0,63}$`
+/// `^[a-z][a-z0-9-]{0,63}$`에서 `search`를 뺀 것
 fn is_query_name(name: &str) -> bool {
-    is_lower_name(name, 64, b'-')
+    name != SEARCH && is_lower_name(name, 64, b'-')
 }
 
 /// `^[a-z][a-z0-9_]{0,31}$`
@@ -170,12 +184,59 @@ mod tests {
                 false,
             ),
             ("/v1/queries/{query}", None, false),
+            ("/v1/queries/search", none, false),
         ];
         let table: Vec<_> = ENDPOINTS
             .iter()
             .map(|row| (row.template, row.query, row.raw_only))
             .collect();
         assert_eq!(table, expected);
+        let posts: Vec<_> = ENDPOINTS
+            .iter()
+            .filter(|row| row.post)
+            .map(|row| row.template)
+            .collect();
+        assert_eq!(posts, ["/v1/queries/search"]);
+    }
+
+    #[test]
+    fn only_exact_search_is_posted() {
+        let search = find("/v1/queries/search").unwrap();
+        assert!(search.post && search.admits("/v1/queries/search"));
+        // 같은 대상을 GET으로 보내는 행이 없다
+        assert!(!row("/v1/queries/{query}").admits("/v1/queries/search"));
+        for path in [
+            "/v1/queries/searches",
+            "/v1/queries/search-x",
+            "/v1/queries/a",
+        ] {
+            assert!(!find(path).unwrap().post, "{path}");
+            assert!(!search.admits(path), "{path}");
+        }
+        for path in [
+            "/v1/search",
+            "/v1/queries/search/",
+            "/v1/queries//search",
+            "/v1/queries/./search",
+            "/v1/queries/a/../search",
+            "/v1/queries/search/../a",
+            "/v1/queries/%73earch",
+            "/v1/queries/Search",
+            "/V1/queries/search",
+            "/api/v3/v1/queries/search",
+            "v1/queries/search",
+        ] {
+            assert!(find(path).is_none(), "{path}");
+            assert!(!search.admits(path), "{path}");
+        }
+        for target in [
+            "/v1/queries/search?",
+            "/v1/queries/search?text=a",
+            "/v1/queries/search?limit=1",
+            "/v1/queries/search#a",
+        ] {
+            assert!(!search.admits(target), "{target}");
+        }
     }
 
     #[test]
