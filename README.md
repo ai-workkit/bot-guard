@@ -133,9 +133,9 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 
 ## 다른 저장소와 연결
 
-- `bot-approval`: 승인 규칙을 적용하고 승인 문서에 서명한다. 서명 발급과 공개 키 배포는 `ai-workkit/bot-approval#12`. bot-approval의 IP 차단 핸들러는 이 저장소로 옮긴다(#20)
+- `bot-approval`: 승인 규칙을 적용하고 승인 문서에 서명한다. 서명 발급과 공개 키 배포는 `ai-workkit/bot-approval#12`. IP 차단은 이 저장소의 `block_ip`이 맡는다(#20)
 - `bot-record`: 실행 결과를 `schema/bot-record.yaml` 필수 속성을 갖춘 JSON으로 만든다(「실행 결과 공통 기록」). `reconcile` 기대 목록에는 `min_runs: 0`으로 등록한다(`ai-workkit/bot-record#34`)
-- `ontology`: 끝난 실행의 결과를 제안 기록에 보낸다(「실행 결과 보내기」). `ai-workkit/ontology#31`의 남은 일
+- `ontology`: 끝난 실행의 결과를 제안 기록에 보낸다(「실행 결과 보내기」)
 - `deploy-check`, `ops-board`, `work-bot`: 실행기의 동작(promote, 이슈 생성, PR 열기, IP 차단)을 쓴다
 - `ui-qa`, `work-bot`: 샌드박스 런처와 도구 프록시를 쓴다
 
@@ -496,7 +496,7 @@ env_vars = ["HTTP_PROXY"]
 
 ## 승인 문서 형식 v2
 
-`bot-approval`이 서명하고 `approval::verify`가 확인한다. v2만 받는다. `bot-approval#12`는 이 형식을 따라 발급해야 하고, 같은 벡터(`testdata/approval/v2/vectors.json`)로 같은 봉투가 나오는지 확인한다. 설계 근거는 `docs/design/tasks/bg-v2.md`, 카드 해시와 배열 값은 `docs/design/tasks/bg-v2x.md`.
+`bot-approval`이 서명하고 `approval::verify`가 확인한다. v2만 받는다. `bot-approval`은 이 형식을 따라 발급하고, 같은 벡터(`testdata/approval/v2/vectors.json`)로 같은 봉투가 나오는지 그쪽 테스트(`signature/vectors_test.go`)가 확인한다. 설계 근거는 `docs/design/tasks/bg-v2.md`, 카드 해시와 배열 값은 `docs/design/tasks/bg-v2x.md`.
 
 봉투(최대 16384바이트, 뒤에 붙은 JSON 공백 포함):
 
@@ -965,7 +965,6 @@ cargo deny --locked check
 - `cargo deny check`는 CI(x86_64 Linux)에서만 돌렸다. 금지 라이선스, 취약점·unsound 공지, yanked 버전, git·다른 레지스트리·path 의존성을 하나씩 넣으면 실패하는 것을 임시 브랜치에서 확인했다(#10)
 - `deny` 워크플로의 매일 실행은 main에 병합된 뒤에야 시작되어 예약 실행 자체는 확인하지 못했다. 공개 저장소는 60일 동안 활동이 없으면 GitHub가 예약 워크플로를 끈다. 꺼지면 Actions 화면에서 다시 켠다
 - 버전을 적은 path 의존성은 `cargo deny check`에 걸리지 않는다. 저장소 안에 들어온 코드라 리뷰에서 본다
-- `bot-approval#12`(Go) 구현이 같은 벡터로 같은 봉투를 만드는지는 확인하지 못했다
 - Linux 결과는 CI에서 확인한다
 - 샌드박스 후보 srt 0.0.84의 탈출 시나리오를 macOS와 ubuntu-latest 러너에서 돌렸다(`docs/sandbox-decision.md`)
 - `scripts/sandbox-launcher.sh`를 macOS arm64와 Ubuntu 24.04 arm64 가상 머신에서 돌렸다. x86_64 Linux는 CI에서 확인한다. 실제 운영 호스트와 다른 배포판은 확인하지 못했다
@@ -979,7 +978,7 @@ cargo deny --locked check
 - UDP 접속과 DNS 질의, ICMP는 macOS에서 막히는 것을 확인했다. Linux의 UDP·DNS·ICMP, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
 - 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API(저장된 질의와 검색)는 확인하지 못했다
-- `body_bytes`와 `calls_per_minute`의 알맞은 값은 정하지 못했다. 실제 에이전트의 호출 기록이 있어야 한다. 온톨로지 응답에서 결과 없음의 모양도 API가 없어 `empty` 판정에 넣지 못했다
+- `body_bytes`와 `calls_per_minute`의 알맞은 값은 정하지 못했다. 실제 에이전트의 호출 기록이 있어야 한다. 온톨로지 응답에서 결과 없음의 모양(`objects`가 빈 배열)은 `empty` 판정에 넣지 않았다
 - MCP 서버는 macOS의 srt 0.0.84 안에서 공식 TypeScript 클라이언트 2.6.0으로 목록과 호출을 확인했다(`scripts/proxy-sandbox.sh`). Linux는 CI에서 확인한다. Claude Code와 Codex가 샌드박스 안에서 이 서버로 도구를 부르는 전체 실행은 모델 자격 증명이 필요해 확인하지 못했다(#15). 실제 모델이 구분 표시를 지키는지도 확인하지 못했다
 - 프록시의 기록 줄을 읽어 `bot-record`로 보내는 쪽은 아직 없다(bot-runtime#27)
 - 프록시의 유출 검사는 자기 토큰의 원문만 찾는다. 상류가 다른 모양으로 바꿔 돌려주거나 본문에 든 다른 비밀값은 걸리지 않는다. 허용 저장소 목록에 넣은 저장소의 파일은 모두 읽힌다
@@ -989,7 +988,7 @@ cargo deny --locked check
 - macOS에서 Apple Events와 `open`으로 다른 앱에 일을 시키는 경로, Intel Mac은 확인하지 못했다
 - 실제 에이전트(모델 호출 포함) 실행은 확인하지 못했다(#15)
 - 샌드박스 안 Chromium은 macOS arm64에서 `scripts/sandbox-browser.sh`로 확인했다(Playwright 1.66.1, srt 0.0.84). 데모 열기와 화면 저장, 허용 밖 주소(다른 루프백 포트, http, https, 화면의 `fetch`와 WebSocket, 프록시를 거치지 않은 접속)와 토큰 파일의 거부까지다. WebRTC는 확인하지 않았다
-- Linux의 같은 확인은 `sandbox-escape` 워크플로가 맡고 아직 돌지 않았다. 유닉스 소켓과 새 네임스페이스를 막고 네트워크를 끊은 컨테이너(arm64)에서 같은 옵션의 Chromium이 데모를 여는 것까지만 봤다. bwrap과 srt는 쓰지 않은 확인이다
+- Linux의 같은 확인은 `sandbox-escape` 워크플로가 맡고 Ubuntu 러너에서 통과했다(2026-12-31)
 - 승인 1회 실행과 재시작 처리는 macOS에서 시험용 핸들러로 확인했다. 프로세스를 `abort`로 죽인 뒤 다시 여는 시험이며, 전원 차단 뒤 커밋이 남는지는 확인하지 못했다(SQLite의 `synchronous=EXTRA`, `fullfsync` 문서에 기댐)
 - GitHub 핸들러는 127.0.0.1의 mock 서버로만 확인했다. 실제 토큰으로 이슈와 PR을 만드는 것, GitHub의 읽기 지연에 `settle_secs`(이슈 120초, PR 300초)가 맞는지는 확인하지 못했다(#9의 토큰이 필요함)
 - GitHub가 이슈와 PR 본문을 바이트 그대로 돌려주는지 확인하지 못했다. 다르면 정상 실행이 `readback_mismatch`(`body`)가 된다. 제목과 본문 길이의 실제 상한도 확인하지 못했다. 넘으면 422라 적용되지 않은 것으로 기록한다
@@ -1003,12 +1002,11 @@ cargo deny --locked check
 - 차단 해제와 음소거 해제는 임시 폴더의 목록 파일과 mock 서버로 확인했다. `bot-guard exec run`으로 차단과 음소거를 실행하고 이어서 푸는 것까지 돌렸다. 실제 Alertmanager에서 만료시킨 음소거의 `endsAt`이 어떤 값으로 돌아오는지, `settle_secs`(60초)가 맞는지는 확인하지 못했다
 - 배포 되돌리기는 mock 서버로 확인했다. 실제 설정 저장소에 커밋을 올리지 않았고, 배포 도구가 되돌린 digest를 반영했는지는 보지 않는다
 - 이슈 닫기와 리뷰 철회는 mock 서버로 확인했다. GraphQL 질의는 GitHub의 공개 스키마로 문법과 필드만 검사했다. 실제 GitHub에서 실행기의 토큰으로 게시기의 리뷰를 숨길 수 있는지는 확인하지 못했다
-- 리뷰 철회가 대조하는 `GET /v1/reviews/<review_id>`는 `ontology`에 아직 없어 mock 서버로만 확인했다. 생기기 전에는 리뷰 철회가 모두 `origin_unreadable`로 거부된다
+- 리뷰 철회가 대조하는 `GET /v1/reviews/<review_id>`는 mock 서버로만 확인했다. `ontology`에 이 API가 생겼고, 그 서버에 붙여 보지는 않았다
 - 허용 목록은 시험용 핸들러로 확인했다
 - 실행기 명령은 127.0.0.1의 mock 서버로 `create_issue`와 `mute_alert`를 끝까지 돌려 확인했다. 승인 서비스가 봉투와 첨부를 이 명령에 넘기는 연결과 `reconcile`의 주기 실행(#2)은 아직 없다
 - 선점한 뒤 호출 전에 죽은 실행은 다음에 저장소를 열 때 `failed/interrupted_before_call`이 되고 기록 줄은 나가지 않는다. 저장소의 행으로만 남는다
 - 온톨로지에 결과를 보내는 것은 mock 서버와, `ontology` 14c9d3e의 처리기를 Postgres 18에 붙여 띄운 127.0.0.1의 서버로 확인했다. 뒤쪽은 `bot-guard exec run`으로 `block_ip`의 성공과 실패를 보내고, 다시 보낸 결과가 하나로 남는 것, 이미 거절된 제안과 없는 제안의 거부를 봤다. 배포한 온톨로지와 `report`의 주기 실행은 확인하지 못했다
 - `execute` 단계 규칙 다섯의 판정이 `ontology`의 Go 구현과 같은 것을 공용 벡터로 확인했다. `exec.windows`의 시각은 초 단위로 적는다. 초 아래가 있으면 `ontology`는 시작을 거부하고 이 저장소는 금지 시간을 넓혀 읽는다(`ontology#32`)
 - 공통 기록은 시험용 핸들러로 만든 27줄을 `bot-record` 8c893a0의 `botrecord-emit`에 넣어 형식 검사를 통과하는 것을 확인했다. 받는 서버가 없는 상태였다. 실제 Collector와 Langfuse까지 보낸 결과, 일일 대사와 맞는지는 확인하지 못했다. 기록을 보내는 쪽은 아직 연결하지 않았다
-- `bot-approval`이 `bind_sha: none`인 액션의 `bound_sha`를 비우는지는 확인하지 못했다. 비우지 않으면 `bound_sha_unexpected`로 거부된다
 - 자기 승인은 확인하지 못한다. 승인 문서에 제안자가 없다. `bot-approval`이 맡는다
