@@ -7,7 +7,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::allow;
-use super::config::{Config, Tool};
+use super::config::{Config, Tool, Upstream};
 use super::http::{Failure, Reply};
 use super::limit::RateLimit;
 use super::log;
@@ -156,6 +156,11 @@ impl Proxy {
             .ok_or(Failure::UnknownTool)?;
         record.tool = name;
         let path = tool.path(&request.args).ok_or(Failure::BadArgs)?;
+        let posted = if tool.endpoint.post {
+            Some(tool.body(&request.args).ok_or(Failure::BadArgs)?)
+        } else {
+            None
+        };
         let upstream = self.config.upstream(tool);
         let token = Token::read(&upstream.token_file).map_err(|_| Failure::TokenUnavailable)?;
         let token = record.token.insert(token);
@@ -165,7 +170,7 @@ impl Proxy {
             .unwrap_or_else(PoisonError::into_inner)
             .take(Instant::now())
             .map_err(Failure::RateLimited)?;
-        let body = self.get(tool, &path, token, &mut record.status)?;
+        let body = self.send(tool, &path, posted, token, &mut record.status)?;
         record.upstream_bytes = Some(body.len());
         let text = String::from_utf8(body).map_err(|_| Failure::UpstreamNotText)?;
         // 자른 뒤에만 찾으면 잘린 자리에 걸친 토큰의 앞부분이 나간다
@@ -177,10 +182,11 @@ impl Proxy {
     }
 
     /// 상류로 나가는 유일한 요청. 에이전트가 보낸 헤더는 넘기지 않는다.
-    fn get(
+    fn send(
         &self,
         tool: &Tool,
         path: &str,
+        posted: Option<String>,
         token: &Token,
         status: &mut Option<u16>,
     ) -> Result<Vec<u8>, Failure> {
@@ -191,15 +197,14 @@ impl Proxy {
             ureq::Error::BodyExceedsLimit(_) => Failure::UpstreamTooLarge,
             _ => Failure::UpstreamUnreachable,
         };
-        let mut response = self
-            .agent
-            .get(format!("{}{path}", upstream.base_url))
-            .header("Authorization", token.bearer())
-            .header("Accept", &upstream.accept)
-            .header("Accept-Encoding", "identity")
-            .header("User-Agent", USER_AGENT)
-            .call()
-            .map_err(failure)?;
+        let url = format!("{}{path}", upstream.base_url);
+        let response = match posted {
+            None => with_headers(self.agent.get(url), upstream, token).call(),
+            Some(body) => with_headers(self.agent.post(url), upstream, token)
+                .header("Content-Type", "application/json")
+                .send(body),
+        };
+        let mut response = response.map_err(failure)?;
         let code = response.status().as_u16();
         *status = Some(code);
         if (300..400).contains(&code) {
@@ -230,6 +235,18 @@ impl Proxy {
             .read_to_vec()
             .map_err(failure)
     }
+}
+
+fn with_headers<B>(
+    request: ureq::RequestBuilder<B>,
+    upstream: &Upstream,
+    token: &Token,
+) -> ureq::RequestBuilder<B> {
+    request
+        .header("Authorization", token.bearer())
+        .header("Accept", &upstream.accept)
+        .header("Accept-Encoding", "identity")
+        .header("User-Agent", USER_AGENT)
 }
 
 #[cfg(test)]

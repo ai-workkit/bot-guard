@@ -17,6 +17,10 @@ const MAX_FILE_PATH_BYTES: usize = 1024;
 const MAX_DESCRIPTION_BYTES: usize = 512;
 /// JSON 정수를 손실 없이 주고받는 상한(2^53 - 1).
 const MAX_INTEGER: i64 = 9_007_199_254_740_991;
+// 온톨로지 검색의 상한. ontology docs/design/search.md 「질의 API」
+const MAX_SEARCH_BYTES: usize = 8192;
+const MAX_TEXT_CHARS: usize = 200;
+const MAX_FOUND: u64 = 100;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -60,6 +64,8 @@ enum RawArg {
     // 단위 variant는 모르는 필드를 거부하지 않아 빈 구조체로 둔다
     Segment {},
     FilePath {},
+    Text {},
+    SomeOf { values: Vec<String> },
 }
 
 /// 값 규칙까지 통과한 설정.
@@ -105,9 +111,16 @@ enum Part {
 #[derive(Debug)]
 pub(super) enum Arg {
     OneOf(Vec<String>),
-    Integer { min: u64, max: u64 },
+    Integer {
+        min: u64,
+        max: u64,
+    },
     Segment,
     FilePath,
+    /// 사람이 쓴 글. JSON 본문에만 담는다.
+    Text,
+    /// 목록에 있는 서로 다른 값 하나 이상. JSON 본문에만 담는다.
+    SomeOf(Vec<String>),
 }
 
 impl Arg {
@@ -127,6 +140,26 @@ impl Arg {
                 .as_str()
                 .filter(|v| v.len() <= MAX_FILE_PATH_BYTES && v.split('/').all(is_segment))
                 .map(str::to_owned),
+            Arg::Text | Arg::SomeOf(_) => None,
+        }
+    }
+
+    /// 본문에 그대로 담을 수 있는 값인지 본다.
+    fn admits(&self, value: &Value) -> bool {
+        match self {
+            Arg::Text => value.as_str().is_some_and(|text| {
+                !text.trim().is_empty()
+                    && !text.contains('\0')
+                    && text.chars().count() <= MAX_TEXT_CHARS
+            }),
+            // 빈 목록은 모든 유형을 뜻해 설정의 목록을 벗어난다
+            Arg::SomeOf(values) => value.as_array().is_some_and(|items| {
+                let distinct: BTreeSet<_> = items.iter().filter_map(Value::as_str).collect();
+                !items.is_empty()
+                    && distinct.len() == items.len()
+                    && distinct.iter().all(|item| values.iter().any(|v| v == item))
+            }),
+            _ => self.accept(value).is_some(),
         }
     }
 
@@ -142,6 +175,17 @@ impl Arg {
                 "type": "string",
                 "maxLength": MAX_FILE_PATH_BYTES,
                 "pattern": "^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$",
+            }),
+            Arg::Text => json!({
+                "type": "string",
+                "minLength": 1,
+                "maxLength": MAX_TEXT_CHARS,
+            }),
+            Arg::SomeOf(values) => json!({
+                "type": "array",
+                "items": { "type": "string", "enum": values },
+                "minItems": 1,
+                "uniqueItems": true,
             }),
         }
     }
@@ -186,6 +230,17 @@ impl Tool {
         }
         // 인자 검사에 빈틈이 있어도 표의 모양이 아닌 대상은 보내지 않는다
         self.endpoint.admits(&target).then_some(target)
+    }
+
+    /// 인자를 검사하고 이름 그대로 담은 JSON 본문을 만든다. 규칙에 맞지 않거나 상한을 넘으면 None.
+    pub(super) fn body(&self, args: &Map<String, Value>) -> Option<String> {
+        let admitted = args.len() == self.args.len()
+            && self
+                .args
+                .iter()
+                .all(|(name, arg)| args.get(name).is_some_and(|value| arg.admits(value)));
+        let body = admitted.then(|| Value::Object(args.clone()).to_string())?;
+        (body.len() <= MAX_SEARCH_BYTES).then_some(body)
     }
 }
 
@@ -380,16 +435,9 @@ fn tool(raw: RawTool) -> Result<Tool, &'static str> {
             return Err("인자 이름 규칙에 맞지 않습니다");
         }
         let arg = match arg {
-            RawArg::OneOf { values } => {
-                let distinct: BTreeSet<&String> = values.iter().collect();
-                if !(1..=256).contains(&values.len()) || distinct.len() != values.len() {
-                    return Err("one_of.values는 서로 다른 값 1~256개여야 합니다");
-                }
-                if !values.iter().all(|v| v.split('/').all(is_segment)) {
-                    return Err("one_of.values의 값이 조각 규칙에 맞지 않습니다");
-                }
-                Arg::OneOf(values)
-            }
+            RawArg::OneOf { values } => Arg::OneOf(checked(values)?),
+            RawArg::SomeOf { values } => Arg::SomeOf(checked(values)?),
+            RawArg::Text {} => Arg::Text,
             RawArg::Integer { min, max } => {
                 if !(0 <= min && min <= max && max <= MAX_INTEGER) {
                     return Err("integer의 범위가 올바르지 않습니다");
@@ -449,7 +497,11 @@ fn tool(raw: RawTool) -> Result<Tool, &'static str> {
         };
         query.push((key.to_owned(), part));
     }
-    if used.len() != args.len() {
+    if endpoint.post {
+        if !args.contains_key("text") || !args.iter().all(|(name, arg)| fits_search(name, arg)) {
+            return Err("검색이 받는 인자는 text와, 있어도 되는 types, limit입니다");
+        }
+    } else if used.len() != args.len() {
         return Err("path에 쓰지 않은 인자가 있습니다");
     }
     Ok(Tool {
@@ -460,6 +512,18 @@ fn tool(raw: RawTool) -> Result<Tool, &'static str> {
         query,
         args,
     })
+}
+
+/// `one_of`와 `some_of`의 `values`.
+fn checked(values: Vec<String>) -> Result<Vec<String>, &'static str> {
+    let distinct: BTreeSet<&String> = values.iter().collect();
+    if !(1..=256).contains(&values.len()) || distinct.len() != values.len() {
+        return Err("values는 서로 다른 값 1~256개여야 합니다");
+    }
+    if !values.iter().all(|v| v.split('/').all(is_segment)) {
+        return Err("values의 값이 조각 규칙에 맞지 않습니다");
+    }
+    Ok(values)
 }
 
 fn placeholder(part: &str) -> Option<&str> {
@@ -483,7 +547,23 @@ fn fits_query(arg: &Arg) -> bool {
     match arg {
         Arg::Integer { .. } | Arg::Segment => true,
         Arg::OneOf(values) => values.iter().all(|v| !v.contains('/')),
-        Arg::FilePath => false,
+        Arg::FilePath | Arg::Text | Arg::SomeOf(_) => false,
+    }
+}
+
+/// 온톨로지 검색의 본문에 있는 필드인지 본다. 봇은 `subject`를 적지 못한다.
+fn fits_search(name: &str, arg: &Arg) -> bool {
+    match name {
+        "text" => matches!(arg, Arg::Text),
+        "types" => matches!(arg, Arg::SomeOf(_)),
+        "limit" => matches!(
+            arg,
+            Arg::Integer {
+                max: ..=MAX_FOUND,
+                ..
+            }
+        ),
+        _ => false,
     }
 }
 
@@ -873,6 +953,157 @@ mod tests {
         assert!(fill < 128);
         assert_eq!(result("a/b", &pairs(fill), ""), Ok(()));
         assert_eq!(result("a/b", &pairs(fill + 1), ""), Err("config_tool"));
+    }
+
+    const TEXT: &str = "text = { kind = \"text\" }\n";
+    const TYPES: &str = "types = { kind = \"some_of\", values = [\"Issue\", \"Doc\"] }\n";
+    const LIMIT: &str = "limit = { kind = \"integer\", min = 1, max = 100 }\n";
+
+    #[test]
+    fn search_config_rules() {
+        let search = "/v1/queries/search";
+        for args in [
+            TEXT.to_owned(),
+            format!("{TEXT}{TYPES}"),
+            format!("{TEXT}{LIMIT}"),
+            format!("{TEXT}{TYPES}{LIMIT}"),
+        ] {
+            assert_eq!(result("a/b", search, &args), Ok(()), "{args}");
+        }
+        for args in [
+            String::new(),
+            TYPES.to_owned(),
+            "text = { kind = \"segment\" }\n".to_owned(),
+            "text = { kind = \"one_of\", values = [\"a\"] }\n".to_owned(),
+            format!("{TEXT}types = {{ kind = \"one_of\", values = [\"Issue\"] }}\n"),
+            format!("{TEXT}types = {{ kind = \"text\" }}\n"),
+            format!("{TEXT}types = {{ kind = \"some_of\", values = [] }}\n"),
+            format!("{TEXT}limit = {{ kind = \"integer\", min = 1, max = 101 }}\n"),
+            format!("{TEXT}limit = {{ kind = \"segment\" }}\n"),
+            format!("{TEXT}subject = {{ kind = \"segment\" }}\n"),
+            format!("{TEXT}other = {{ kind = \"text\" }}\n"),
+        ] {
+            assert_eq!(result("a/b", search, &args), Err("config_tool"), "{args}");
+        }
+        for path in [
+            "/v1/queries/search?text={text}",
+            "/v1/queries/search?limit=1",
+            "/v1/queries/search?",
+            "/v1/queries/search/",
+            "/v1/queries/Search",
+            "/v1/queries/%73earch",
+            "/v1/queries/searches",
+            "/v1/search",
+            "/api/v3/v1/queries/search",
+            // 새 kind는 경로와 쿼리에 쓰지 못한다
+            "/v1/queries/a?text={text}",
+        ] {
+            assert_eq!(result("a/b", path, TEXT), Err("config_tool"), "{path}");
+        }
+        let types = "/v1/queries/a?types={types}";
+        assert_eq!(result("a/b", types, TYPES), Err("config_tool"));
+        let trees = "/repos/{repo}/git/trees/{ref}";
+        for kind in [
+            "{ kind = \"text\" }",
+            "{ kind = \"some_of\", values = [\"a\"] }",
+        ] {
+            let args = format!("{REPO}ref = {kind}\n");
+            assert_eq!(result("a/b", trees, &args), Err("config_tool"), "{kind}");
+        }
+    }
+
+    #[test]
+    fn search_body_rules() {
+        let source = tool_config(
+            "a/b",
+            "/v1/queries/search",
+            &format!("{TEXT}{TYPES}{LIMIT}"),
+        );
+        let config = Config::parse(source.as_bytes()).unwrap();
+        let tool = config.tool("t").unwrap().1;
+        let body = |text: Value, types: Value, limit: Value| {
+            let args = json!({"text": text, "types": types, "limit": limit});
+            let body = tool.body(args.as_object().unwrap())?;
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), args);
+            Some(body)
+        };
+        let issue = || json!(["Issue"]);
+        let long = "가".repeat(200);
+        for text in ["a", " 결제 오류 ", "a\"}\n{", long.as_str()] {
+            assert!(body(json!(text), issue(), json!(1)).is_some(), "{text}");
+        }
+        assert!(body(json!("a"), json!(["Doc", "Issue"]), json!(100)).is_some());
+        for text in [
+            json!(""),
+            json!(" \n\u{3000}"),
+            json!(format!("{long}a")),
+            json!("a\0b"),
+            json!(1),
+            json!(null),
+            json!(["a"]),
+        ] {
+            assert_eq!(body(text.clone(), issue(), json!(1)), None, "{text}");
+        }
+        // 빈 목록은 온톨로지에서 모든 유형을 뜻해 설정의 목록을 벗어난다
+        for types in [
+            json!([]),
+            json!(null),
+            json!("Issue"),
+            json!(["Person"]),
+            json!(["Issue", "Person"]),
+            json!(["Issue", "Issue"]),
+            json!([1]),
+        ] {
+            assert_eq!(body(json!("a"), types.clone(), json!(1)), None, "{types}");
+        }
+        for limit in [json!(0), json!(101), json!(-1), json!("1"), json!(1.0)] {
+            assert_eq!(body(json!("a"), issue(), limit.clone()), None, "{limit}");
+        }
+        assert_eq!(
+            tool.input_schema(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "types": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["Issue", "Doc"]},
+                        "minItems": 1,
+                        "uniqueItems": true,
+                    },
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                },
+                "required": ["limit", "text", "types"],
+                "additionalProperties": false,
+            })
+        );
+    }
+
+    #[test]
+    fn search_body_size_limit() {
+        // 유형 이름의 길이로 본문을 상한과 그 다음 바이트에 맞춘다
+        let body = |bytes: usize| {
+            let fixed = json!({"text": "a", "types": [""]}).to_string().len();
+            let mut left = bytes - fixed;
+            let mut types = Vec::new();
+            for i in 0.. {
+                let name = format!("{i:03}{}", "a".repeat(125));
+                if left <= name.len() {
+                    types.push(name[..left].to_owned());
+                    break;
+                }
+                left -= name.len() + "\"\",".len();
+                types.push(name);
+            }
+            let args = format!("{TEXT}types = {{ kind = \"some_of\", values = {types:?} }}\n");
+            let source = tool_config("a/b", "/v1/queries/search", &args);
+            let config = Config::parse(source.as_bytes()).unwrap();
+            let args = json!({"text": "a", "types": types});
+            assert_eq!(args.to_string().len(), bytes);
+            config.tool("t").unwrap().1.body(args.as_object().unwrap())
+        };
+        assert!(body(8192).is_some());
+        assert_eq!(body(8193), None);
     }
 
     #[test]

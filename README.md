@@ -4,7 +4,7 @@ ai-workkit에서 변경 권한 토큰을 쥐는 유일한 저장소다. 구성�
 
 1. 실행기: `bot-approval`이 서명한 승인만 받아, 허용 목록에 있는 동작을 한 번만 실행하고 결과를 다시 읽어 확인한다
 2. 샌드박스 런처: 에이전트(LLM) 프로세스를 토큰 없이, 정해진 디렉터리와 네트워크 안에서만 실행한다(Linux, macOS)
-3. 읽기 전용 도구 프록시: 에이전트가 읽기 토큰도 직접 갖지 않고 허용된 GET 요청만 프록시를 거쳐 부른다. MCP를 쓰는 에이전트는 stdio 서버 `bot-guard mcp`로 같은 프록시를 부른다
+3. 읽기 전용 도구 프록시: 에이전트가 읽기 토큰도 직접 갖지 않고 허용된 조회만 프록시를 거쳐 부른다. MCP를 쓰는 에이전트는 stdio 서버 `bot-guard mcp`로 같은 프록시를 부른다
 
 다른 ai-workkit 저장소보다 작게 유지하고 리뷰를 더 엄하게 한다.
 
@@ -84,6 +84,7 @@ Rust. 이 저장소의 코드는 모두 ai-workkit의 Rust 판단 기준에 해�
 | 도구 프록시 `bot-guard proxy` | 없음 | 읽기 전용 토큰 | 에이전트의 도구 요청 |
 | MCP 서버 `bot-guard mcp` | 없음 | 없음. 에이전트와 같은 샌드박스, 같은 OS 사용자 | 에이전트의 MCP 메시지, 프록시가 준 상류 본문 |
 
+- 프록시가 상류로 보내는 것은 조회뿐이다. GET이 아닌 것은 온톨로지 검색(`POST /v1/queries/search`) 하나이고 상태를 바꾸지 않는다
 - 변경 토큰은 실행기 프로세스만 읽는다. 샌드박스 런처와 프록시는 변경 토큰을 받지 않는다
 - 실행기는 승인 문서 하나에 동작 하나만 실행하고, 실패해도 다시 실행하지 않는다
 
@@ -229,7 +230,7 @@ SRT_PKG="$HOME/.cache/ai-workkit/srt/node_modules/@anthropic-ai/sandbox-runtime"
 bot-guard proxy --config <파일> --listen <unix 소켓 절대 경로 또는 127.0.0.1:포트>
 ```
 
-- 도구 이름과 인자를 받아 설정에 적힌 GET 요청 하나로 바꿔 실행. 설정에 없는 도구, 규칙에 맞지 않는 인자는 상류에 보내기 전에 거부
+- 도구 이름과 인자를 받아 설정에 적힌 조회 요청 하나로 바꿔 실행. 설정에 없는 도구, 규칙에 맞지 않는 인자는 상류에 보내기 전에 거부
 - 준비가 끝나면 표준 오류에 `bot-guard: proxy: listening <주소>`. 시작 거부는 종료 코드 125, SIGTERM·SIGINT는 143·130
 - 유닉스 소켓 권한은 0660. TCP는 `127.0.0.1`만 받음
 - 요청 형식, 응답 판정, 시작 거부 코드는 [bg-16](docs/design/tasks/bg-16.md), 허용 표와 상한, 기록은 [v0.3 설계](docs/design/v0.3-proxy.md)의 #17, #18 절
@@ -272,6 +273,8 @@ max = 9007199254740991
 | `integer` | `min` 이상 `max` 이하 정수 |
 | `segment` | 1~128바이트 `[A-Za-z0-9._-]`, `.`와 `..` 제외 |
 | `file_path` | 1~1024바이트. `/`로 나눈 조각이 모두 `segment` 규칙을 지킴. 앞뒤 `/`와 `//` 거부 |
+| `text` | 1~200자의 글. 빈칸뿐이거나 NUL이 있으면 거부. 온톨로지 검색의 본문에만 씀 |
+| `some_of` | `values`에 있는 서로 다른 문자열 하나 이상의 배열. 온톨로지 검색의 본문에만 씀 |
 
 `path`에 적을 수 있는 경로는 `src/proxy/allow.rs`의 표에 있는 것뿐이다. 표에 없으면 `config_tool`로 시작을 거부하고, 행을 더하려면 코드를 고쳐 리뷰를 거친다.
 
@@ -286,14 +289,36 @@ max = 9007199254740991
 | `/repos/{repo}/contents/{path}` | `ref` |
 | `/repos/{repo}/git/trees/{ref}` | `recursive` |
 | `/v1/queries/<질의 이름>` | `^[a-z][a-z0-9_]{0,31}$`인 키 |
+| `/v1/queries/search` | 없음. 이 행만 POST로 보내고 인자를 JSON 본문에 담음(「온톨로지 검색」) |
 
-- 검색(`/search/*`), GraphQL, 온톨로지 자유 질의는 저장소 허용 목록을 우회하므로 표에 없음
+- GitHub 검색(`/search/*`), GraphQL, 온톨로지 자유 질의는 저장소 허용 목록을 우회하므로 표에 없음
 - `{repo}`는 `one_of`만 받고 이 `values`가 허용 저장소 목록. 값은 `소유자/저장소`이고 대소문자를 구분함. `{number}`는 `min`이 1 이상인 `integer`, `{path}`는 `file_path`나 `one_of`, `{ref}`는 `segment`나 `one_of`
 - 쿼리는 `path = "/repos/{repo}/pulls/{number}/files?per_page=30&page={page}"`처럼 적음. 값은 글자이거나 값 전체가 `{인자}`(`integer`, `segment`, `one_of`)
-- 질의 이름은 설정에 글자로 적음(`^[a-z][a-z0-9-]{0,63}$`). 에이전트가 고르지 못함
+- 질의 이름은 설정에 글자로 적음(`^[a-z][a-z0-9-]{0,63}$`, `search` 제외). 에이전트가 고르지 못함
 - GitHub Enterprise Server는 `/repos/` 앞에 `/api/v3`를 붙임
 - 보내기 직전에 완성한 경로와 쿼리를 표와 다시 대조함. 인코딩(`%`), `..`, `//`가 있으면 고치지 않고 `bad_args`로 거부
 - `/`가 든 브랜치 이름과 공백·한글·`[`·`@`·`~`가 든 파일 경로는 읽지 못함. 브랜치는 커밋 SHA로 대신함
+
+온톨로지 검색은 다음처럼 적는다. 계약은 ontology의 `docs/design/search.md` 「질의 API」.
+
+```toml
+[[tools]]
+name = "search"
+description = "제목과 이름으로 객체 찾기"
+upstream = "ontology"
+path = "/v1/queries/search"
+
+[tools.args]
+text = { kind = "text" }
+types = { kind = "some_of", values = ["Issue", "Doc"] }
+limit = { kind = "integer", min = 1, max = 100 }
+```
+
+- `text`는 꼭 있어야 하고 `types`와 `limit`은 빼도 됨. 이 셋 밖의 인자, 다른 `kind`, 100을 넘는 `limit.max`는 `config_tool`. 적은 인자는 호출할 때 모두 필요함
+- `types`를 적으면 봇은 그 유형만 찾음. 빈 배열은 온톨로지에서 모든 유형을 뜻하므로 `bad_args`로 거부. `types`를 적지 않으면 색인하는 모든 유형을 찾음
+- 본문은 8192바이트까지. 넘으면 상류에 보내지 않고 `bad_args`
+- 찾는 말은 기록에 남기지 않음
+- 어느 봇이 검색할 수 있는지는 온톨로지가 토큰의 `queries`로 정함. `search`가 없으면 `upstream_status`와 403. 프록시는 토큰의 내용을 읽지 않음
 
 `accept`는 상류마다 하나라서 같은 `base_url`과 `token_file`을 쓰는 상류를 응답 형식마다 둔다(`github.toml`의 `github`, `github_raw`, `github_diff`). `contents` 도구의 상류는 `application/vnd.github.raw+json`이어야 한다. 비공개 저장소의 폴더를 조회하면 응답의 `download_url`에 다른 토큰이 들어 있어, 파일 원문이 아닌 응답은 본문을 버리고 `upstream_not_file`로 거부한다. 폴더 내용은 `git/trees`로 읽는다.
 
@@ -910,7 +935,7 @@ cargo deny --locked check
 - macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처 자신의 환경은 `launcher_env`로 거부하고 다른 프로세스는 막지 못한다. 이 사실은 `scripts/sandbox-launcher.sh`의 「한계」 시나리오로 고정했다(#13)
 - UDP 접속과 DNS 질의, ICMP는 macOS에서 막히는 것을 확인했다. Linux의 UDP·DNS·ICMP, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
-- 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API는 확인하지 못했다
+- 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API(저장된 질의와 검색)는 확인하지 못했다
 - `body_bytes`와 `calls_per_minute`의 알맞은 값은 정하지 못했다. 실제 에이전트의 호출 기록이 있어야 한다. 온톨로지 응답에서 결과 없음의 모양도 API가 없어 `empty` 판정에 넣지 못했다
 - MCP 서버는 macOS의 srt 0.0.84 안에서 공식 TypeScript 클라이언트 2.6.0으로 목록과 호출을 확인했다(`scripts/proxy-sandbox.sh`). Linux는 CI에서 확인한다. Claude Code와 Codex가 샌드박스 안에서 이 서버로 도구를 부르는 전체 실행은 모델 자격 증명이 필요해 확인하지 못했다(#15). 실제 모델이 구분 표시를 지키는지도 확인하지 못했다
 - 프록시의 기록 줄을 읽어 `bot-record`로 보내는 쪽은 아직 없다(bot-runtime#27)

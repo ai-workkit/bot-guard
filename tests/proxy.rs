@@ -17,7 +17,7 @@ const BIN: &str = env!("CARGO_BIN_EXE_bot-guard");
 const TOKEN: &str = "ghs_FAKETOKENFAKETOKEN123";
 const WAIT: Duration = Duration::from_secs(5);
 
-/// 받은 요청 머리를 적고 정해 둔 바이트를 돌려주는 상류.
+/// 받은 요청을 적고 정해 둔 바이트를 돌려주는 상류.
 struct Upstream {
     port: u16,
     seen: Arc<Mutex<Vec<String>>>,
@@ -32,10 +32,10 @@ impl Upstream {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let head = read_head(&mut stream);
-                log.lock().unwrap().push(head.clone());
+                let request = read_request(&mut stream);
+                log.lock().unwrap().push(request.clone());
                 // 프록시가 상한에서 먼저 끊으면 쓰기가 실패한다
-                let _ = stream.write_all(&respond(&head));
+                let _ = stream.write_all(&respond(&request));
             }
         });
         Upstream { port, seen }
@@ -60,6 +60,21 @@ fn read_head(stream: &mut TcpStream) -> String {
         }
     }
     String::from_utf8_lossy(&head).into_owned()
+}
+
+/// 머리와 `Content-Length`만큼의 본문.
+fn read_request(stream: &mut TcpStream) -> String {
+    let mut request = read_head(stream);
+    let (head, body) = request.split_once("\r\n\r\n").unwrap_or((&request, ""));
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(": "))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .map_or(0, |(_, value)| value.parse().unwrap());
+    let mut rest = vec![0; length - body.len()];
+    stream.read_exact(&mut rest).unwrap();
+    request.push_str(std::str::from_utf8(&rest).unwrap());
+    request
 }
 
 /// 요청을 받기만 하고 답은 테스트가 고른 때에 하는 상류.
@@ -203,6 +218,44 @@ since = {{ kind = "segment" }}
     let path = dir.path("files.toml");
     std::fs::write(&path, config).unwrap();
     Server::spawn(command(&path, "127.0.0.1:0"))
+}
+
+/// 온톨로지 검색 도구 하나를 둔 서버.
+fn start_with_search(dir: &Dir, upstream: &Upstream) -> Server {
+    dir.token(TOKEN, 0o600);
+    let config = format!(
+        r#"version = 1
+[limits]
+body_bytes = 1048576
+calls_per_minute = 600
+[upstreams.ontology]
+base_url = "http://127.0.0.1:{port}"
+token_file = "{token}"
+accept = "application/json"
+[[tools]]
+name = "search"
+description = "제목과 이름으로 객체 찾기"
+upstream = "ontology"
+path = "/v1/queries/search"
+[tools.args]
+text = {{ kind = "text" }}
+types = {{ kind = "some_of", values = ["Issue", "Doc"] }}
+limit = {{ kind = "integer", min = 1, max = 100 }}
+"#,
+        port = upstream.port,
+        token = dir.path("token").display()
+    );
+    let path = dir.path("search.toml");
+    std::fs::write(&path, config).unwrap();
+    Server::spawn(command(&path, "127.0.0.1:0"))
+}
+
+fn search_args(text: &str) -> Value {
+    json!({"text": text, "types": ["Issue"], "limit": 20})
+}
+
+fn search(server: &Server, args: &Value) -> Answer {
+    server.call(&json!({"tool": "search", "args": args}).to_string())
 }
 
 fn read_file(path: &str) -> String {
@@ -535,6 +588,95 @@ fn saved_query_is_forwarded() {
     let requests = upstream.requests();
     assert_eq!(requests.len(), 1);
     assert!(requests[0].starts_with("GET /v1/queries/merge-rate?since=4w HTTP/1.1\r\n"));
+}
+
+#[test]
+fn search_is_posted_with_a_json_body() {
+    let found = r#"{"results":[],"more":false,"index":"ok"}"#;
+    let upstream = Upstream::fixed(ok(found.as_bytes()));
+    let dir = Dir::new("search");
+    let server = start_with_search(&dir, &upstream);
+    let args = search_args("결제 \"오류\"\r\nX-Other: 1");
+    let answer = search(&server, &args);
+    assert_eq!(answer.body, json!({"ok": true, "body": found}));
+    let (text, is_error) = Mcp::start(&server).call("search", args.clone());
+    assert!(!is_error, "{text}");
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 2);
+    for request in requests {
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /v1/queries/search HTTP/1.1\r\n"));
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), args);
+        let head = head.to_ascii_lowercase();
+        assert!(
+            head.contains("\r\ncontent-type: application/json"),
+            "{head}"
+        );
+        assert!(head.contains("\r\naccept: application/json"), "{head}");
+        assert!(head.contains("\r\naccept-encoding: identity"), "{head}");
+        assert!(!head.contains("x-other") && !head.contains("transfer-encoding"));
+        let token = format!("\r\nauthorization: bearer {TOKEN}").to_ascii_lowercase();
+        assert!(head.contains(&token));
+    }
+}
+
+#[test]
+fn bad_search_never_reaches_upstream() {
+    let upstream = Upstream::fixed(ok(b"{}"));
+    let dir = Dir::new("search-bad");
+    let server = start_with_search(&dir, &upstream);
+    let changed = |key: &str, value: Value| {
+        let mut args = search_args("caller-marker");
+        args[key] = value;
+        args
+    };
+    let mut missing = search_args("caller-marker");
+    missing.as_object_mut().unwrap().remove("limit");
+    for args in [
+        changed("text", json!("caller-marker".repeat(20))),
+        changed("text", json!(" ")),
+        changed("types", json!([])),
+        changed("types", json!(["Person"])),
+        changed("limit", json!(101)),
+        changed("subject", json!("person:1")),
+        changed("offset", json!(1)),
+        missing,
+    ] {
+        search(&server, &args).assert_refused(403, "bad_args");
+    }
+    let mut call = json!({"tool": "search", "args": search_args("caller-marker")});
+    call["method"] = "GET".into();
+    server
+        .call(&call.to_string())
+        .assert_refused(400, "bad_request");
+    assert_eq!(upstream.requests().len(), 0);
+    let stderr = server.stop();
+    assert!(!stderr.contains("marker"), "{stderr}");
+}
+
+#[test]
+fn search_text_is_not_logged() {
+    // 토큰의 queries에 search가 없으면 온톨로지가 403을 준다
+    for (status, http, code) in [
+        ("200 OK", 200, None),
+        ("403 Forbidden", 502, Some("upstream_status")),
+        ("302 Found", 502, Some("upstream_redirect")),
+    ] {
+        let upstream = Upstream::new(move |request| {
+            let body = request.split_once("\r\n\r\n").unwrap().1;
+            response(status, "Location: /v1/search\r\n", body.as_bytes())
+        });
+        let dir = Dir::new("search-log");
+        let server = start_with_search(&dir, &upstream);
+        let answer = search(&server, &search_args("caller-marker"));
+        assert_eq!(answer.http, http, "{}", answer.raw);
+        assert_eq!(answer.body["error"]["code"].as_str(), code);
+        assert_eq!(answer.raw.contains("marker"), code.is_none());
+        assert_eq!(upstream.requests().len(), 1);
+        let stderr = server.stop();
+        assert!(!stderr.contains("marker"), "{stderr}");
+        assert!(stderr.contains(" tool=search result="), "{stderr}");
+    }
 }
 
 #[test]
