@@ -93,6 +93,7 @@ proptest! {
             0..=8,
         ),
         description in "[ -~]{1,200}",
+        card_template in 1i64..=2,
     ) {
         let mut approval = Approval {
             proposal_id, action, target, reason, bound_sha: sha,
@@ -103,7 +104,7 @@ proptest! {
                 .into_iter()
                 .map(|(name, (sha256, size))| Attachment { name, sha256, size })
                 .collect(),
-            card_template: 1,
+            card_template,
             card_sha256: String::new(),
         };
         // 정의 순서는 payload 키 순서와 무관하므로 뒤집어 둔다.

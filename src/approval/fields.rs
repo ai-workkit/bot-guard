@@ -1,5 +1,5 @@
 use super::error::ApprovalError;
-use super::{Approval, CARD_TEMPLATE, MAX_ATTACHMENT_BYTES, MAX_SAFE_INT, ParamValue};
+use super::{Approval, CARD_TEMPLATES, MAX_ATTACHMENT_BYTES, MAX_SAFE_INT, ParamValue};
 
 pub(crate) const POLICY_PREFIX: &str = "policy:";
 /// 정책 승인을 받는 유일한 액션. 설정으로 늘리지 않는다.
@@ -92,7 +92,7 @@ pub(super) fn check(a: &Approval, max_ttl_secs: i64) -> Result<(), ApprovalError
     }
     check_params(a)?;
     check_attachments(a)?;
-    if a.card_template != CARD_TEMPLATE {
+    if !CARD_TEMPLATES.contains(&a.card_template) {
         return Err(bad("card_template", "unsupported"));
     }
     if a.card_sha256.len() != 64 || !is_lower_hex(&a.card_sha256) {

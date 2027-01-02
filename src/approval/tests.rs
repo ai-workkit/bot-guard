@@ -927,6 +927,23 @@ fn 카드_해시_불일치_거부() {
     }
 }
 
+/// 문서에 적힌 번호의 카드만 만든다. 다른 번호로는 맞춰 보지 않는다.
+#[test]
+fn 카드를_문서의_템플릿으로_만듦() {
+    let (one, def) = card_case();
+    let number = |n: i64| format!(r#""card_template":{n}"#);
+    let two = seal_with(&changed(&one, &number(1), &number(2)), &def);
+    for (payload, own, other) in [(&one, 1, 2), (&two, 2, 1)] {
+        let verified = run_def(payload, &def).unwrap();
+        assert_eq!(verified.approval.card_template, own);
+        assert_eq!(
+            run_def(&changed(payload, &number(own), &number(other)), &def),
+            Err(ApprovalError::CardMismatch),
+            "{own} -> {other}"
+        );
+    }
+}
+
 #[test]
 fn 정책_승인도_카드_대조() {
     let def = test_def("post_review_comment", &[]);
@@ -1109,7 +1126,7 @@ fn params_배열_규칙() {
 
 #[test]
 fn 카드_필드_형식() {
-    for n in [0, 2] {
+    for n in [0, 3] {
         let p = changed(
             &payload_json(),
             r#""card_template":1"#,

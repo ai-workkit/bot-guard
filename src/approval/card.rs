@@ -12,8 +12,9 @@ use super::error::ApprovalError;
 use super::fields::{has_control, is_lower_hex, valid_name};
 use super::{Approval, Attachment, ParamValue};
 
-/// 검증기가 아는 카드 템플릿 번호.
-pub const CARD_TEMPLATE: i64 = 1;
+/// 검증기가 아는 카드 템플릿 번호. 1은 거절 버튼, 2는 이유를 골라 거절하는 메뉴가 있는 카드다.
+/// 카드의 값과 키 순서는 같고 `template` 값만 다르다.
+pub const CARD_TEMPLATES: [i64; 2] = [1, 2];
 /// 카드 해시 앞에 붙이는 도메인 분리 접두사.
 pub const CARD_DOMAIN: &[u8] = b"ai-workkit/approval-card\0";
 
