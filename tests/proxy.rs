@@ -1311,6 +1311,265 @@ fn every_call_has_a_tool_span() {
     }
 }
 
+/// 객체를 돌려주는 도구들을 두고 `--objects`로 띄운 서버.
+fn start_with_objects(dir: &Dir, upstream: &Upstream, body_bytes: usize) -> Server {
+    dir.token(TOKEN, 0o600);
+    let mut config = format!(
+        r#"version = 1
+[limits]
+body_bytes = {body_bytes}
+calls_per_minute = 600
+[upstreams.up]
+base_url = "http://127.0.0.1:{port}"
+token_file = "{token}"
+accept = "application/json"
+[[tools]]
+name = "find"
+description = "객체 찾기"
+upstream = "up"
+path = "/v1/queries/search"
+[tools.args]
+text = {{ kind = "text" }}
+types = {{ kind = "some_of", values = ["Issue"] }}
+limit = {{ kind = "integer", min = 1, max = 100 }}
+"#,
+        port = upstream.port,
+        token = dir.path("token").display()
+    );
+    for (name, path) in [
+        ("issue", "/repos/{repo}/issues/{number}"),
+        ("issue_again", "/repos/{repo}/issues/{number}"),
+        ("comments", "/repos/{repo}/issues/{number}/comments"),
+        ("pull", "/repos/{repo}/pulls/{number}"),
+        ("board", "/v1/queries/board?number={number}"),
+    ] {
+        let repo = if path.contains("{repo}") {
+            r#"repo = { kind = "one_of", values = ["org/repo"] }"#
+        } else {
+            ""
+        };
+        config.push_str(&format!(
+            r#"
+[[tools]]
+name = "{name}"
+description = "d"
+upstream = "up"
+path = "{path}"
+[tools.args]
+number = {{ kind = "integer", min = 1, max = 100 }}
+{repo}
+"#
+        ));
+    }
+    let path = dir.path("objects.toml");
+    std::fs::write(&path, config).unwrap();
+    let mut command = command(&path, "127.0.0.1:0");
+    command.arg("--objects").stdout(Stdio::piped());
+    Server::spawn(command)
+}
+
+fn numbered(tool: &str, n: u64) -> String {
+    json!({"tool": tool, "args": {"repo": "org/repo", "number": n}}).to_string()
+}
+
+fn board(n: u64) -> String {
+    json!({"tool": "board", "args": {"number": n}}).to_string()
+}
+
+/// 신호로 끝내고 표준 출력 전체를 받는다.
+fn stdout_after(mut server: Server, signal: Signal, code: i32) -> String {
+    kill_process(Pid::from_child(&server.child), signal).unwrap();
+    let mut out = String::new();
+    let mut stdout = server.child.stdout.take().unwrap();
+    stdout.read_to_string(&mut out).unwrap();
+    assert_eq!(exit_code(&mut server.child), Some(code));
+    out
+}
+
+fn objects_of(server: Server) -> Value {
+    let out = stdout_after(server, Signal::TERM, 143);
+    assert_eq!(out.matches('\n').count(), 1, "{out}");
+    serde_json::from_str(&out).unwrap()
+}
+
+/// 이슈, PR, 질의, 검색에 정해진 객체를 주는 상류. 이슈 번호가 그대로 id에 들어간다.
+fn github_and_ontology() -> Upstream {
+    Upstream::new(|request| {
+        let target = request.split(' ').nth(1).unwrap();
+        let body = if let Some(n) = target.strip_prefix("/repos/org/repo/issues/") {
+            if n.ends_with("/comments") {
+                json!([{"node_id": "IC_1", "body": "text-marker"}])
+            } else {
+                json!({"node_id": format!("I_{n}"), "number": 1, "title": "text-marker issue:I_title"})
+            }
+        } else if target.starts_with("/repos/org/repo/pulls/") {
+            json!({"node_id": "PR_1", "number": 7, "title": "text-marker",
+                "base": {"repo": {"node_id": "R_1"}}})
+        } else if target == "/v1/queries/search" {
+            json!({"results": [{"type": "Issue", "id": "issue:I_found", "title": "text-marker"}],
+                "more": false, "index": "ok"})
+        } else {
+            json!({"objects": [
+                {"type": "Issue", "id": "issue:I_1", "observed_at": "2027-01-01T00:00:00Z", "stale": false,
+                    "properties": {"title": "text-marker"}},
+                {"type": "Team", "id": "team:core", "observed_at": "2027-01-01T00:00:00Z", "stale": null,
+                    "properties": {}}
+            ], "next": ""})
+        };
+        ok(body.to_string().as_bytes())
+    })
+}
+
+#[test]
+fn returned_objects_are_listed_once() {
+    let upstream = github_and_ontology();
+    let dir = Dir::new("objects");
+    let server = start_with_objects(&dir, &upstream, 1_048_576);
+    let find =
+        json!({"tool": "find", "args": {"text": "query-marker", "types": ["Issue"], "limit": 5}});
+    for call in [
+        numbered("issue", 1),
+        numbered("issue_again", 1),
+        numbered("pull", 3),
+        board(1),
+        find.to_string(),
+    ] {
+        assert_eq!(server.call(&call).http, 200, "{call}");
+    }
+    // 키가 더 있으면 실패한다. 제목과 찾는 말은 어디에도 없다
+    assert_eq!(
+        objects_of(server),
+        json!({"v": 1, "calls": 5, "complete": true, "missing": [], "objects": [
+            {"id": "issue:I_1", "tool": "issue"},
+            {"id": "pr:R_1#7", "tool": "pull"},
+            {"id": "team:core", "tool": "board"},
+            {"id": "issue:I_found", "tool": "find"},
+        ]})
+    );
+}
+
+#[test]
+fn ids_written_by_the_caller_are_not_listed() {
+    let upstream = github_and_ontology();
+    let dir = Dir::new("forged");
+    let server = start_with_objects(&dir, &upstream, 1_048_576);
+    let forged = "issue:I_forged";
+    let find = json!({"tool": "find", "args": {"text": forged, "types": ["Issue"], "limit": 5}});
+    assert_eq!(server.call(&find.to_string()).http, 200);
+    for (body, http) in [
+        (json!({"tool": forged, "args": {}}), 403),
+        (
+            json!({"tool": "issue", "args": {"repo": forged, "number": 1}}),
+            403,
+        ),
+        (
+            json!({"tool": "issue", "args": {"repo": "org/repo", "number": 1}, "objects": [{"id": forged}]}),
+            400,
+        ),
+        (
+            json!({"v": 1, "objects": [{"id": forged, "tool": "issue"}]}),
+            400,
+        ),
+    ] {
+        assert_eq!(server.call(&body.to_string()).http, http, "{body}");
+    }
+    // 목록을 읽거나 쓰는 HTTP 경로가 없다
+    for method in ["GET", "POST", "PUT"] {
+        let request = format!(
+            "{method} /v1/objects HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\n\r\n",
+            server.address
+        );
+        assert_ne!(server.send(request.as_bytes()).http, 200, "{method}");
+    }
+    assert_eq!(
+        objects_of(server),
+        json!({"v": 1, "calls": 5, "complete": true, "missing": [],
+            "objects": [{"id": "issue:I_found", "tool": "find"}]})
+    );
+}
+
+#[test]
+fn unread_bodies_make_the_list_incomplete() {
+    let upstream = github_and_ontology();
+    let dir = Dir::new("unread");
+    let server = start_with_objects(&dir, &upstream, 1_048_576);
+    assert_eq!(server.call(&numbered("comments", 1)).http, 200);
+    assert_eq!(server.call(&numbered("issue", 1)).http, 200);
+    assert_eq!(
+        objects_of(server),
+        json!({"v": 1, "calls": 2, "complete": false, "missing": ["no_reader"],
+            "objects": [{"id": "issue:I_1", "tool": "issue"}]})
+    );
+
+    // 잘라서 준 본문의 객체는 적지 않는다
+    let long = Upstream::new(|_| {
+        ok(json!({"node_id": "I_1", "body": "x".repeat(2000)})
+            .to_string()
+            .as_bytes())
+    });
+    let server = start_with_objects(&dir, &long, 1024);
+    assert_eq!(server.call(&numbered("issue", 1)).http, 200);
+    assert_eq!(
+        objects_of(server),
+        json!({"v": 1, "calls": 1, "complete": false, "missing": ["body_cut"], "objects": []})
+    );
+}
+
+#[test]
+fn failed_calls_only_count() {
+    // 글에는 없고 JSON으로 감쌀 때 생기는 토큰
+    let escaped = "u0001FAKEFAKEFAKE";
+    let upstream = Upstream::new(|request| {
+        if request.starts_with("GET /repos/org/repo/issues/1 ") {
+            return response("404 Not Found", "", br#"{"node_id":"I_1"}"#);
+        }
+        if request.starts_with("GET /repos/org/repo/issues/2 ") {
+            return ok(json!({"node_id": "I_2", "body": TOKEN})
+                .to_string()
+                .as_bytes());
+        }
+        ok(b"\x01FAKEFAKEFAKE")
+    });
+    let dir = Dir::new("failed");
+    let server = start_with_objects(&dir, &upstream, 1_048_576);
+    server
+        .call(&numbered("issue", 1))
+        .assert_refused(502, "upstream_status");
+    server
+        .call(&numbered("issue", 2))
+        .assert_refused(502, "response_withheld");
+    dir.token(escaped, 0o600);
+    server
+        .call(&numbered("issue", 3))
+        .assert_refused(502, "response_withheld");
+    assert_eq!(
+        objects_of(server),
+        json!({"v": 1, "calls": 3, "complete": true, "missing": [], "objects": []})
+    );
+}
+
+#[test]
+fn list_is_written_only_when_asked_and_at_the_end() {
+    let upstream = github_and_ontology();
+    let dir = Dir::new("asked");
+    let server = start_with_objects(&dir, &upstream, 1_048_576);
+    assert!(stdout_after(server, Signal::INT, 130).contains("\"calls\":0"));
+
+    // 강제로 끝난 프로세스는 목록을 남기지 않는다
+    let mut server = start_with_objects(&dir, &upstream, 1_048_576);
+    assert_eq!(server.call(&numbered("issue", 1)).http, 200);
+    server.child.kill().unwrap();
+    let mut out = String::new();
+    let mut stdout = server.child.stdout.take().unwrap();
+    stdout.read_to_string(&mut out).unwrap();
+    assert_eq!(out, "");
+
+    dir.token(TOKEN, 0o600);
+    let mut plain = command(&dir.config(upstream.port), "127.0.0.1:0");
+    plain.stdout(Stdio::piped());
+    assert_eq!(stdout_after(Server::spawn(plain), Signal::TERM, 143), "");
+}
+
 /// 종료를 기다린다. 끝나지 않으면 죽이고 실패한다.
 fn exit_code(child: &mut Child) -> Option<i32> {
     let deadline = Instant::now() + WAIT;
@@ -1395,6 +1654,15 @@ fn usage_errors() {
             "--token",
             "x",
         ],
+        vec![
+            "--config",
+            config,
+            "--listen",
+            "127.0.0.1:0",
+            "--objects",
+            "/tmp/x",
+        ],
+        vec!["--config", config, "--objects", "--listen", "127.0.0.1:0"],
         vec!["--listen", "127.0.0.1:0", "--config", config],
         vec!["--config", config],
         vec![],
