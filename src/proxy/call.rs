@@ -12,6 +12,7 @@ use super::http::{Failure, Reply};
 use super::limit::RateLimit;
 use super::log;
 use super::record::{self, ResultStatus};
+use super::returned::Returned;
 use super::slack;
 use crate::token::Token;
 
@@ -29,6 +30,14 @@ pub(super) struct Proxy {
     limit: Mutex<RateLimit>,
     /// 도구 호출 하나가 상류를 기다리는 시간. 여러 번 물어도 합이 이 안이다.
     total: Duration,
+    /// 돌려준 객체의 목록. 내보낸 뒤에는 `Closed`이고 본문을 더 돌려주지 않는다.
+    returned: Mutex<List>,
+}
+
+enum List {
+    Off,
+    Open(Returned),
+    Closed,
 }
 
 #[derive(Deserialize)]
@@ -50,6 +59,8 @@ struct Record<'a> {
 struct Fetched {
     text: String,
     keep: usize,
+    /// 허용 표의 행.
+    template: &'static str,
 }
 
 impl Fetched {
@@ -73,7 +84,8 @@ impl Fetched {
 }
 
 impl Proxy {
-    pub(super) fn new(config: Config, timeouts: Timeouts) -> Proxy {
+    /// `list`이면 돌려준 객체를 모은다.
+    pub(super) fn new(config: Config, timeouts: Timeouts, list: bool) -> Proxy {
         // 리다이렉트를 따라가거나 환경 변수의 프록시를 쓰면 토큰이 다른 곳으로 나간다
         let agent = ureq::Agent::config_builder()
             .max_redirects(0)
@@ -89,6 +101,42 @@ impl Proxy {
             agent,
             limit,
             total: timeouts.total,
+            returned: Mutex::new(if list {
+                List::Open(Returned::default())
+            } else {
+                List::Off
+            }),
+        }
+    }
+
+    /// 목록을 닫고 꺼낸다. 모으지 않았으면 None.
+    pub(super) fn close_list(&self) -> Option<Value> {
+        let mut list = self.returned.lock().unwrap_or_else(PoisonError::into_inner);
+        match &*list {
+            List::Open(returned) => {
+                let value = returned.to_json();
+                *list = List::Closed;
+                Some(value)
+            }
+            List::Off | List::Closed => None,
+        }
+    }
+
+    /// 호출을 목록에 적는다. 목록이 닫혀 적을 수 없으면 false이고, 그때는 본문을 돌려주면 안 된다.
+    fn note(&self, tool: &str, body: Option<&Fetched>) -> bool {
+        let mut list = self.returned.lock().unwrap_or_else(PoisonError::into_inner);
+        match (&mut *list, body) {
+            (List::Off, _) | (List::Closed, None) => true,
+            (List::Closed, Some(_)) => false,
+            (List::Open(returned), None) => {
+                returned.failed();
+                true
+            }
+            (List::Open(returned), Some(body)) => {
+                let cut = body.keep < body.text.len();
+                returned.answered(tool, body.template, &body.text, cut);
+                true
+            }
         }
     }
 
@@ -122,16 +170,24 @@ impl Proxy {
             upstream_bytes: None,
             token: None,
         };
-        let (mut reply, mut result, mut result_status) = match self.perform(request, &mut record) {
-            Ok(fetched) => (fetched.reply(), "ok", fetched.status()),
-            Err(failure) => (failure.reply(), failure.code(), ResultStatus::Error),
+        let mut outcome = self.perform(request, &mut record);
+        let mut reply = match &outcome {
+            Ok(fetched) => fetched.reply(),
+            Err(failure) => failure.reply(),
         };
         // 성공과 오류가 모두 지나는 한 곳에서, 보낼 바이트를 다 만든 뒤에 본다
         if record.token.is_some_and(|t| t.appears_in(&reply.body)) {
             reply = Failure::ResponseWithheld.reply();
-            result = Failure::ResponseWithheld.code();
-            result_status = ResultStatus::Error;
+            outcome = Err(Failure::ResponseWithheld);
         }
+        if !self.note(record.tool, outcome.as_ref().ok()) {
+            reply = Failure::Busy.reply();
+            outcome = Err(Failure::Busy);
+        }
+        let (result, result_status) = match &outcome {
+            Ok(fetched) => ("ok", fetched.status()),
+            Err(failure) => (failure.code(), ResultStatus::Error),
+        };
         let took = started.elapsed();
         let status = record.status.map_or("-".to_owned(), |s| s.to_string());
         let upstream_bytes = record
@@ -196,7 +252,11 @@ impl Proxy {
             None => fetch(&path, posted)?,
         };
         let keep = text.floor_char_boundary(self.config.limits.body_bytes);
-        Ok(Fetched { text, keep })
+        Ok(Fetched {
+            text,
+            keep,
+            template: tool.endpoint.template,
+        })
     }
 
     /// 상류로 나가는 유일한 요청. 에이전트가 보낸 헤더는 넘기지 않는다.
@@ -321,6 +381,7 @@ mod tests {
                     connect: Duration::from_millis(500),
                     total: Duration::from_millis(500),
                 },
+                false,
             );
             let started = Instant::now();
             let reply = proxy.call(br#"{"tool":"t","args":{}}"#);
@@ -375,6 +436,7 @@ mod tests {
                 connect: Duration::from_millis(500),
                 total: Duration::from_millis(1_000),
             },
+            false,
         );
         let started = Instant::now();
         // 요청마다 시간을 새로 주면 1.7초에 끝난다
@@ -383,6 +445,65 @@ mod tests {
             br#"{"error":{"code":"upstream_timeout"},"ok":false}"#
         );
         assert!(started.elapsed() < Duration::from_millis(1500));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 목록을 내보낼 때 상류를 기다리던 호출은 본문을 받지 못한다. 받으면 목록에 없는 객체가 나간다.
+    #[test]
+    fn closed_list_stops_bodies() {
+        let dir = test_dir("closed");
+        let token = dir.join("token");
+        std::fs::write(&token, "ghs_FAKEFAKEFAKEFAKE").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = format!(
+            "version = 1\n[limits]\nbody_bytes = 1024\ncalls_per_minute = 6\n\
+             [upstreams.a]\nbase_url = \"http://127.0.0.1:{}\"\n\
+             token_file = \"{}\"\naccept = \"a/b\"\n\
+             [[tools]]\nname = \"t\"\ndescription = \"d\"\nupstream = \"a\"\npath = \"/v1/queries/x\"\nargs = {{}}\n",
+            listener.local_addr().unwrap().port(),
+            token.display()
+        );
+        let timeouts = Timeouts {
+            connect: Duration::from_secs(5),
+            total: Duration::from_secs(5),
+        };
+        let proxy = Proxy::new(Config::parse(config.as_bytes()).unwrap(), timeouts, true);
+        let call = || proxy.call(br#"{"tool":"t","args":{}}"#);
+        let answer = |mut stream: std::net::TcpStream| {
+            let body = r#"{"objects":[{"type":"Doc","id":"doc:1"}],"next":""}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        };
+        let accept = || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0u8; 4096]).unwrap() > 0);
+            stream
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(call);
+            answer(accept());
+            assert_eq!(first.join().unwrap().http, 200);
+
+            let waiting = scope.spawn(call);
+            let stream = accept();
+            assert_eq!(
+                proxy.close_list(),
+                Some(
+                    serde_json::json!({"v": 1, "calls": 1, "complete": true, "missing": [],
+                    "objects": [{"id": "doc:1", "tool": "t"}]})
+                )
+            );
+            answer(stream);
+            let reply = waiting.join().unwrap();
+            assert_eq!(reply.http, 503);
+            assert_eq!(reply.body, br#"{"error":{"code":"busy"},"ok":false}"#);
+        });
+        assert_eq!(proxy.close_list(), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

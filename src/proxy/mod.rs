@@ -8,9 +8,11 @@ pub mod config;
 mod http;
 mod limit;
 mod record;
+mod returned;
 mod slack;
 
 use std::ffi::OsStr;
+use std::io::Write;
 use std::net::{Ipv4Addr, TcpListener};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
@@ -60,7 +62,8 @@ impl Listen {
 }
 
 /// 신호를 받을 때까지 돈다. Ok이면 종료 코드(143, 130). Err이면 듣기 시작하지 않았다.
-pub fn serve(config_file: &Path, listen: &Listen) -> Result<u8, Refusal> {
+/// `objects`이면 끝낼 때 돌려준 객체의 목록을 표준 출력에 한 줄로 쓴다.
+pub fn serve(config_file: &Path, listen: &Listen, objects: bool) -> Result<u8, Refusal> {
     let config = Config::parse(&config::read_file(config_file)?)?;
     for (name, path) in config.token_files() {
         Token::read(path).map_err(|why| {
@@ -72,14 +75,15 @@ pub fn serve(config_file: &Path, listen: &Listen) -> Result<u8, Refusal> {
     }
     let mut signals = Signals::new([SIGTERM, SIGINT])
         .map_err(|e| Refusal::new("listen_io", format!("신호 처리: {e}")))?;
-    let proxy = Arc::new(Proxy::new(config, TIMEOUTS));
+    let proxy = Arc::new(Proxy::new(config, TIMEOUTS, objects));
+    let serving = proxy.clone();
 
     match listen {
         Listen::Unix(path) => {
             let listener = bind_unix(path)?;
             log(&format!("listening {}", path.display()));
             std::thread::spawn(move || {
-                accept(|| listener.accept().map(|(s, _)| s), &proxy, None);
+                accept(|| listener.accept().map(|(s, _)| s), &serving, None);
             });
         }
         Listen::Tcp(port) => {
@@ -88,7 +92,7 @@ pub fn serve(config_file: &Path, listen: &Listen) -> Result<u8, Refusal> {
             let host = format!("127.0.0.1:{port}");
             log(&format!("listening {host}"));
             std::thread::spawn(move || {
-                accept(|| listener.accept().map(|(s, _)| s), &proxy, Some(host));
+                accept(|| listener.accept().map(|(s, _)| s), &serving, Some(host));
             });
         }
     }
@@ -99,6 +103,12 @@ pub fn serve(config_file: &Path, listen: &Listen) -> Result<u8, Refusal> {
         && let Err(e) = std::fs::remove_file(path)
     {
         log(&format!("소켓 파일을 지우지 못했습니다: {e}"));
+    }
+    if let Some(list) = proxy.close_list() {
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = writeln!(out, "{list}").and_then(|()| out.flush()) {
+            log(&format!("객체 목록을 쓰지 못했습니다: {e}"));
+        }
     }
     let signal = signal.and_then(|s| u8::try_from(s).ok()).unwrap_or(0);
     Ok(128 + signal)

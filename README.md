@@ -271,7 +271,7 @@ SRT_PKG="$HOME/.cache/ai-workkit/srt/node_modules/@anthropic-ai/sandbox-runtime"
 ## 도구 프록시
 
 ```sh
-bot-guard proxy --config <파일> --listen <unix 소켓 절대 경로 또는 127.0.0.1:포트>
+bot-guard proxy --config <파일> --listen <unix 소켓 절대 경로 또는 127.0.0.1:포트> [--objects]
 ```
 
 - 도구 이름과 인자를 받아 설정에 적힌 조회 요청 하나로 바꿔 실행. 설정에 없는 도구, 규칙에 맞지 않는 인자는 상류에 보내기 전에 거부
@@ -458,6 +458,19 @@ bot-guard: proxy: call tool=read_issue result=ok status=200 bytes=5120 ms=231 up
 - 도구 이름은 설정에 있는 것만 적고 모르는 도구와 해석하지 못한 요청은 `-`. 인자, 경로, 본문, 토큰은 적지 않음
 - 요청을 다 읽기 전에 거부한 연결(`busy`, `request_too_large`, `origin_refused` 등)은 기록이 없음
 - 표준 오류를 닫거나 버리면 기록이 사라짐. 쓰기 실패는 호출 결과에 영향이 없음
+
+돌려준 객체의 목록. `--objects`를 주면 SIGTERM이나 SIGINT로 끝낼 때 표준 출력에 한 줄을 쓴다.
+
+```json
+{"calls":3,"complete":false,"missing":["no_reader"],"objects":[{"id":"issue:I_example","tool":"read_issue"}],"v":1}
+```
+
+- 상류 본문에서 읽은 id만 적음. 에이전트가 답이나 도구 인자에 적은 id, 객체의 제목과 내용, 질의에 넣은 값은 적지 않음
+- `complete`가 `false`이면 돌려줬지만 적지 못한 객체가 있을 수 있음. 까닭은 `missing`. 객체는 100개까지
+- 목록은 프록시 하나의 합계. 실행마다 나누려면 실행마다 프록시를 하나씩 띄움
+- 프록시를 띄운 쪽이 표준 출력을 파이프로 받아 끝까지 읽음. 파일로 받으면 샌드박스 정책의 `read`와 `write` 밖에 둠
+- 한 줄이 없거나 해석되지 않거나 모르는 `v`이면 `complete: false`로 봄. 강제로 끝난 프로세스는 쓰지 못함
+- id를 읽는 도구와 `missing`의 값은 [v0.3 설계](docs/design/v0.3-proxy.md#115-돌려준-객체의-목록)의 #115 절
 
 샌드박스에서 닿는 방법:
 
@@ -1009,6 +1022,7 @@ cargo deny --locked check
 - `body_bytes`와 `calls_per_minute`의 알맞은 값은 정하지 못했다. 실제 에이전트의 호출 기록이 있어야 한다. 온톨로지 응답에서 결과 없음의 모양(`objects`가 빈 배열)은 `empty` 판정에 넣지 않았다
 - MCP 서버는 macOS의 srt 0.0.84 안에서 공식 TypeScript 클라이언트 2.6.0으로 목록과 호출을 확인했다(`scripts/proxy-sandbox.sh`). Linux는 CI에서 확인한다. Claude Code와 Codex가 샌드박스 안에서 이 서버로 도구를 부르는 전체 실행은 모델 자격 증명이 필요해 확인하지 못했다(#15). 실제 모델이 구분 표시를 지키는지도 확인하지 못했다
 - 프록시의 기록 줄을 읽어 `bot-record`로 보내는 쪽은 아직 없다(bot-runtime#27)
+- 돌려준 객체의 목록은 시험용 상류로만 확인했다. 실제 GitHub과 온톨로지의 응답으로는 확인하지 못했다. 목록을 받는 쪽과 실행마다 프록시를 띄우는 쪽은 아직 없다(#115)
 - 프록시의 유출 검사는 자기 토큰의 원문만 찾는다. 상류가 다른 모양으로 바꿔 돌려주거나 본문에 든 다른 비밀값은 걸리지 않는다. 허용 저장소 목록에 넣은 저장소의 파일은 모두 읽힌다
 - 런처가 SIGKILL로 죽으면 명령이 남는다. 감독 프로세스가 cgroup이나 컨테이너 단위로 끝내야 한다
 - macOS에서 새 세션을 만들어 프로세스 그룹을 벗어난 프로세스는 런처가 끝난 뒤에도 남는다. 파일 제한은 그대로 걸려 있어 밖에는 쓰지 못한다. 감독 프로세스가 사용자 단위로 끝내야 한다

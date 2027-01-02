@@ -1,5 +1,5 @@
 //! `bot-guard run --policy <파일> -- <명령> [인자...]`,
-//! `bot-guard proxy --config <파일> --listen <주소>`, `bot-guard mcp --connect <주소>`,
+//! `bot-guard proxy --config <파일> --listen <주소> [--objects]`, `bot-guard mcp --connect <주소>`,
 //! `bot-guard exec init|run|reconcile|report|cleanup`.
 //! 계약은 `docs/design/tasks/bg-11.md`, `bg-16.md`, `docs/design/v0.3-proxy.md`, `v0.1-executor.md`.
 
@@ -13,8 +13,7 @@ use bot_guard::proxy::{self, Listen};
 use bot_guard::sandbox::{self, Refusal};
 
 const USAGE: &str = "bot-guard run --policy <파일> -- <명령> [인자...]";
-const PROXY_USAGE: &str =
-    "bot-guard proxy --config <파일> --listen <유닉스 소켓 절대 경로 또는 127.0.0.1:포트>";
+const PROXY_USAGE: &str = "bot-guard proxy --config <파일> --listen <유닉스 소켓 절대 경로 또는 127.0.0.1:포트> [--objects]";
 const MCP_USAGE: &str = "bot-guard mcp --connect 127.0.0.1:<1~65535>";
 
 /// 런처와 실행기의 거부를 나타내는 종료 코드.
@@ -23,9 +22,8 @@ const REFUSED: u8 = 125;
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let outcome = match args.split_first() {
-        Some((sub, rest)) if sub == "proxy" => {
-            parse_proxy(rest).and_then(|(config, listen)| proxy::serve(&config, &listen))
-        }
+        Some((sub, rest)) if sub == "proxy" => parse_proxy(rest)
+            .and_then(|(config, listen, objects)| proxy::serve(&config, &listen, objects)),
         Some((sub, rest)) if sub == "mcp" => parse_mcp(rest).and_then(mcp::serve),
         Some((sub, rest)) if sub == "exec" => exec::cli::main(rest),
         _ => parse(&args).and_then(|(policy, command)| sandbox::run(&policy, &command)),
@@ -67,8 +65,12 @@ fn parse(args: &[OsString]) -> Result<(PathBuf, Vec<String>), Refusal> {
 }
 
 /// `proxy` 뒤의 인자. 토큰을 받는 옵션은 없다.
-fn parse_proxy(args: &[OsString]) -> Result<(PathBuf, Listen), Refusal> {
+fn parse_proxy(args: &[OsString]) -> Result<(PathBuf, Listen, bool), Refusal> {
     let usage = || Refusal::new("usage", PROXY_USAGE);
+    let (args, objects) = match args {
+        [args @ .., last] if last == "--objects" => (args, true),
+        _ => (args, false),
+    };
     let [config, file, listen, address] = args else {
         return Err(usage());
     };
@@ -76,7 +78,7 @@ fn parse_proxy(args: &[OsString]) -> Result<(PathBuf, Listen), Refusal> {
         return Err(usage());
     }
     let address = Listen::parse(address).ok_or_else(usage)?;
-    Ok((PathBuf::from(file), address))
+    Ok((PathBuf::from(file), address, objects))
 }
 
 /// `mcp` 뒤의 인자. 도구 프록시의 TCP 포트를 돌려준다.
