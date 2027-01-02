@@ -49,7 +49,7 @@
 
 | 값 | 빠짐 | 서명 뒤 바뀜 | 다시 서명했지만 카드와 다름 |
 |---|---|---|---|
-| 화면 해시 | `card_sha256 누락`, `card_template 누락` | `card_sha256 변조`, `card_template 변조` | `카드 뒤 params 변경` 등 `card_mismatch` 9개 |
+| 화면 해시 | `card_sha256 누락`, `card_template 누락` | `card_sha256 변조`, `card_template 변조` | `카드 뒤 params 변경` 등 `card_mismatch` 10개 |
 | 정책 버전 | `action_type_version 누락` | `action_type_version 변조` | `모르는 정의 버전` |
 | 되돌리기 | 카드가 늘 담으므로 빠진 문서를 만들 수 없음. 표시가 다른 카드로 확인 | `card_sha256 변조` | `카드의 되돌리기 표시 불일치` |
 
@@ -78,7 +78,7 @@
 | 순서 | 필드 | 타입 | 규칙 | 위반 때 `reason` |
 |---|---|---|---|---|
 | 12 | `params` | 객체 | 값 종류에 문자열 배열을 더함. 아래 | 기존 넷과 `list_count`, `list_item`, `list_duplicate` |
-| 14 | `card_template` | 정수 | 1. 검증기가 아는 템플릿 번호만 | `unsupported` |
+| 14 | `card_template` | 정수 | 1, 2. 검증기가 아는 템플릿 번호만 | `unsupported` |
 | 15 | `card_sha256` | 문자열 | 소문자 16진 64자 | `format` |
 
 - 정책 승인(`policy:…`) 문서도 같은 규칙. 사람이 보지 않았으므로 값의 뜻은 「플랫폼이 이 제안으로 만든 카드」. 빈 값을 허용하는 갈래를 두지 않음
@@ -112,7 +112,7 @@
 
 | 자리 | 출처 |
 |---|---|
-| `template` | payload `card_template` |
+| `template` | payload `card_template`. 1은 거절 버튼, 2는 이유를 골라 거절하는 메뉴가 있는 카드. 나머지 값과 키 순서는 두 번호가 같음 |
 | `action.id`, `action.version` | payload `action`, `action_type_version`. 이 둘로 정의를 찾음 |
 | `action.description`, `risk` | 정의의 `description`, `risk` |
 | `action.revert_kind`, `revert_action` | 정의의 `revert.kind`, `revert.action`. 액션이 없으면 `""` |
@@ -156,7 +156,7 @@ pub struct Approval {
     pub card_sha256: String,
 }
 
-pub const CARD_TEMPLATE: i64 = 1;
+pub const CARD_TEMPLATES: [i64; 2] = [1, 2];
 pub const CARD_DOMAIN: &[u8] = b"ai-workkit/approval-card\0";
 
 pub struct ParamDef { pub name: String, pub kind: String } // kind는 정의의 parameters[].type
@@ -255,7 +255,7 @@ CardMismatch                                          // "card_mismatch"
 | `tests/exec_support/mod.rs` | `payload` 함수에 새 필드 둘과 카드 해시. 위와 같은 조건 |
 | `src/approval/tests.rs` | 도우미 payload를 15개 필드로 바꾸고 아래 테스트 추가. `params_값_종류`에서 배열은 통과 쪽으로 옮김 |
 | `tests/common/mod.rs` | 벡터 파일의 `defs`로 `cfg().actions`를 채우는 도우미. 실행기 테스트도 이 설정을 씀 |
-| `tests/approval_vectors.rs` | 새 파일 모양, 이름 목록 59개, 카드 정규 표현 비교 |
+| `tests/approval_vectors.rs` | 새 파일 모양, 이름 목록 61개, 카드 정규 표현 비교 |
 | `tests/approval_proptest.rs` | 왕복에 배열과 카드 해시 추가, 임의 `params` 판정에 `CardMismatch` 추가 |
 | `testdata/approval/v2/vectors.json` | 부록으로 교체 |
 | `Cargo.toml`, `Cargo.lock` | `sha2` |
@@ -272,7 +272,7 @@ CardMismatch                                          // "card_mismatch"
 
 | 안전장치 | 빼는 방법 | 실패해야 하는 테스트(`src/approval/tests.rs`) | 통과로 바뀌는 벡터(`벡터_파일`) |
 |---|---|---|---|
-| 승인 카드 해시 불일치 거부 | 13단계의 해시 비교 삭제 | `카드_해시_불일치_거부` | `카드 뒤 …` 여섯, `카드의 …` 둘 |
+| 승인 카드 해시 불일치 거부 | 13단계의 해시 비교 삭제 | `카드_해시_불일치_거부` | `카드 뒤 …` 일곱, `카드의 …` 둘 |
 | 승인 카드 해시 불일치 거부 | 정책 승인 문서만 13단계 생략 | `정책_승인도_카드_대조` | `카드 뒤 bound_sha 변경`, `카드 뒤 첨부 변경` |
 | 승인 카드 해시 불일치 거부 | 카드에 넣을 때 정의에 없는 파라미터를 조용히 뺌 | `정의에_없는_파라미터_거부` | `정의에 없는 파라미터` |
 | 모르는 필드 거부 유지 | `Approval`의 `deny_unknown_fields` 삭제 | `payload_모르는_필드` | `payload 모르는 필드` |
@@ -283,7 +283,8 @@ CardMismatch                                          // "card_mismatch"
 | 배열 값 규칙 | 중복 확인 삭제 | `params_배열_규칙` | `params 배열 중복 요소` |
 
 - 위 벡터는 안전장치 하나만 빼면 `ok`가 되도록 나머지 값(서명, 카드 해시)을 모두 맞춘 것. 다른 검사에 먼저 걸려 우연히 거부되는 벡터는 안전장치를 확인하지 못함
-- `card_template` 확인과 `card_sha256` 형식 확인은 빼도 13단계에서 거부됨. 벡터 `card_template 2`, `card_sha256 대문자`는 코드가 `card_mismatch`로 바뀌어 실패. 두 검사는 원인을 알려 주는 용도
+- `card_template` 확인을 빼면 벡터 `card_template 3`이 `ok`가 됨. 모르는 템플릿의 카드는 이 저장소가 아는 규칙으로 그린 화면이 아님
+- `card_sha256` 형식 확인은 빼도 13단계에서 거부됨. 벡터 `card_sha256 대문자`는 코드가 `card_mismatch`로 바뀌어 실패. 이 검사는 원인을 알려 주는 용도
 
 나머지 테스트.
 
@@ -294,10 +295,11 @@ CardMismatch                                          // "card_mismatch"
 | `모르는_정의_버전_거부` | `from_toml_str`가 만든 그대로의 빈 `actions`, 버전만 다른 정의에서 `UnknownActionType` |
 | `액션_정의_규칙` | `ActionDefs::new` 표의 `field`마다 한 가지 위반과 경계 통과 |
 | `params_배열_규칙` | 1개·32개 통과, 0개·33개, 빈 요소, 1024·1025바이트, 제어 문자, 중복. 숫자·`null`·중첩은 `malformed_payload` |
-| `카드_필드_형식` | `card_template` 0·2·`"1"`, `card_sha256` 63자·65자·대문자·빈 문자열 |
+| `카드를_문서의_템플릿으로_만듦` | 템플릿 1과 2의 문서를 받고, 해시를 둔 채 번호만 서로 바꾸면 `CardMismatch` |
+| `카드_필드_형식` | `card_template` 0·3·`"1"`, `card_sha256` 63자·65자·대문자·빈 문자열 |
 | `payload_필드_누락`(기존) | 15개 필드로 늘림 |
 | `reason은_동작_영역을_바꾸지_않는다` | `reason`만 다른 두 카드의 정규 표현에서 `action` 값의 바이트가 같음 |
-| `벡터_파일`, `벡터_이름_목록_고정`(기존) | 59개의 `expect`. `ok` 여덟은 다시 서명한 봉투와 `card_canonical` 출력이 파일과 같음 |
+| `벡터_파일`, `벡터_이름_목록_고정`(기존) | 61개의 `expect`. `ok` 아홉은 다시 서명한 봉투와 `card_canonical` 출력이 파일과 같음 |
 | `유효_범위_왕복`(proptest, 기존) | 배열을 포함한 임의 유효 값에 카드 해시를 채우면 그대로 돌아옴 |
 
 ## 공유 벡터
@@ -319,7 +321,7 @@ CardMismatch                                          // "card_mismatch"
 | params 중첩 | 없음. 객체 값 `{"a":{}}`은 계속 거부 |
 | 나머지 | 없음 |
 
-추가한 28개. A는 「정상 1명」, B는 「정책 승인과 첨부」, L은 「params 문자열 배열」. 「변조」는 `sig`를 A의 것으로 두고, 그 밖은 고친 payload에 다시 서명.
+추가한 30개. A는 「정상 1명」, B는 「정책 승인과 첨부」, L은 「params 문자열 배열」. 「변조」는 `sig`를 A의 것으로 두고, 그 밖은 고친 payload에 다시 서명.
 
 | 이름 | 만드는 법 | `expect` |
 |---|---|---|
@@ -339,7 +341,8 @@ CardMismatch                                          // "card_mismatch"
 | params 배열 빈 요소 | `["p1",""]`, 위와 같음 | `invalid_field` |
 | params 배열 중복 요소 | `["p1","p1"]`, 위와 같음 | `invalid_field` |
 | params 배열 줄바꿈 요소 | `["p1\nbug"]`, 위와 같음 | `invalid_field` |
-| card_template 2 | A의 값을 2로 | `invalid_field` |
+| 카드 템플릿 2 | A의 값을 2로, 해시도 이 값으로 계산 | `ok` |
+| card_template 3 | A의 값을 3으로, 해시도 이 값으로 계산 | `invalid_field` |
 | card_sha256 대문자 | A의 해시를 대문자로 | `invalid_field` |
 | 모르는 정의 버전 | A의 버전을 `fedcba9876543210`으로 | `unknown_action_type` |
 | 카드 뒤 params 변경 | L의 `title`을 `다른 엔드포인트`로 | `card_mismatch` |
@@ -348,11 +351,12 @@ CardMismatch                                          // "card_mismatch"
 | 카드 뒤 bound_sha 변경 | B의 `bound_sha`를 `f` 40자로 | `card_mismatch` |
 | 카드 뒤 첨부 변경 | B의 첨부 해시 앞 8자를 0으로 | `card_mismatch` |
 | 카드 뒤 reason 변경 | A의 `reason`을 `other`로 | `card_mismatch` |
+| 카드 뒤 card_template 변경 | A의 값을 2로, 해시는 A 그대로 | `card_mismatch` |
 | 카드의 되돌리기 표시 불일치 | A의 해시를 `revert_kind` `none`, `revert_action` `""`인 카드의 해시로 | `card_mismatch` |
 | 카드의 위험도 표시 불일치 | A의 해시를 `risk` `low`인 카드의 해시로 | `card_mismatch` |
 | 정의에 없는 파라미터 | A의 `params`를 `{"force":"yes"}`로, 해시는 A 그대로 | `card_mismatch` |
 
-- 서명자 쪽 비교: `bad_signature`, `unsupported_version`, `malformed_envelope`를 뺀 50개는 payload에 다시 서명한 봉투가 파일과 같음. `ok` 여덟은 해석한 payload를 다시 직렬화해도 같음
+- 서명자 쪽 비교: `bad_signature`, `unsupported_version`, `malformed_envelope`를 뺀 52개는 payload에 다시 서명한 봉투가 파일과 같음. `ok` 아홉은 해석한 payload를 다시 직렬화해도 같음
 
 ## ontology 문서와 어긋나는 곳
 
@@ -379,7 +383,7 @@ cargo test --all-targets --locked
 ! grep -rn 'approval/v1' src tests
 ```
 
-벡터 꺼내기(저장소 루트에서 실행).
+설계 때의 벡터 꺼내기(저장소 루트에서 실행). 부록에는 템플릿 2를 더하며 바꾼 벡터가 없으므로 지금 파일을 이것으로 덮어쓰지 않음.
 
 ```sh
 sed -n '/^{$/,/^}$/p' docs/design/tasks/bg-v2x.md > testdata/approval/v2/vectors.json

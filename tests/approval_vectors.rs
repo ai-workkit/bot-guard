@@ -34,7 +34,7 @@ struct Env {
 }
 
 /// 벡터를 빼거나 더하면 이 목록도 함께 고쳐야 한다.
-const NAMES: [&str; 59] = [
+const NAMES: [&str; 61] = [
     "정상 1명",
     "정상 2명",
     "params 정의 순서",
@@ -43,6 +43,7 @@ const NAMES: [&str; 59] = [
     "정책 승인과 첨부",
     "params 문자열 배열",
     "params 순서 뒤바뀜",
+    "카드 템플릿 2",
     "필드 변조",
     "card_sha256 변조",
     "card_template 변조",
@@ -75,7 +76,7 @@ const NAMES: [&str; 59] = [
     "params 배열 중복 요소",
     "params 배열 줄바꿈 요소",
     "action_type_version 형식",
-    "card_template 2",
+    "card_template 3",
     "card_sha256 대문자",
     "정책 승인 버전 불일치",
     "정책 승인 금지 액션",
@@ -86,6 +87,7 @@ const NAMES: [&str; 59] = [
     "카드 뒤 bound_sha 변경",
     "카드 뒤 첨부 변경",
     "카드 뒤 reason 변경",
+    "카드 뒤 card_template 변경",
     "카드의 되돌리기 표시 불일치",
     "카드의 위험도 표시 불일치",
     "정의에 없는 파라미터",

@@ -17,7 +17,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::config::ApprovalConfig;
 pub use card::{
-    ActionDef, ActionDefs, CARD_DOMAIN, CARD_TEMPLATE, DefError, ParamDef, card_canonical,
+    ActionDef, ActionDefs, CARD_DOMAIN, CARD_TEMPLATES, DefError, ParamDef, card_canonical,
 };
 pub(crate) use envelope::decode_key_bytes;
 pub use error::ApprovalError;
