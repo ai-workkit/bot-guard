@@ -333,6 +333,7 @@ max = 9007199254740991
 | `/repos/{repo}/git/trees/{ref}` | `recursive` |
 | `/v1/queries/<질의 이름>` | `^[a-z][a-z0-9_]{0,31}$`인 키 |
 | `/v1/queries/search` | 없음. 이 행만 POST로 보내고 인자를 JSON 본문에 담음(「온톨로지 검색」) |
+| `/api/conversations.replies` | `channel`, `ts`, `oldest`. 셋 모두 글자로 적음(「Slack 스레드 조회」) |
 
 - GitHub 검색(`/search/*`), GraphQL, 온톨로지 자유 질의는 저장소 허용 목록을 우회하므로 표에 없음
 - `{repo}`는 `one_of`만 받고 이 `values`가 허용 저장소 목록. 값은 `소유자/저장소`이고 대소문자를 구분함. `{number}`는 `min`이 1 이상인 `integer`, `{path}`는 `file_path`나 `one_of`, `{ref}`는 `segment`나 `one_of`
@@ -362,6 +363,31 @@ limit = { kind = "integer", min = 1, max = 100 }
 - 본문은 8192바이트까지. 넘으면 상류에 보내지 않고 `bad_args`
 - 찾는 말은 기록에 남기지 않음
 - 어느 봇이 검색할 수 있는지는 온톨로지가 토큰의 `queries`로 정함. `search`가 없으면 `upstream_status`와 403. 프록시는 토큰의 내용을 읽지 않음
+
+Slack 스레드 조회는 다음처럼 적는다. 설정이 스레드 하나를 고정하므로 부르는 쪽이 실행마다 설정을 만들어 프록시를 띄운다. 이유와 계약은 [v0.3 설계](docs/design/v0.3-proxy.md#57-slack-스레드-조회)의 #57 절.
+
+```toml
+[upstreams.slack]
+base_url = "https://slack.com"
+token_file = "/run/bot-guard/slack-read-token"
+accept = "application/json"
+
+[[tools]]
+name = "thread_replies"
+description = "부른 뒤에 달린 답글"
+upstream = "slack"
+path = "/api/conversations.replies?channel=C0EXAMPLE&ts=1700000000.000100&oldest=1700000100.000200"
+args = {}
+```
+
+- `channel`은 방, `ts`는 스레드의 첫 글, `oldest`는 부른 글. `oldest` 뒤에 달린 답글만 줌. 인자를 두거나, 셋 가운데 하나가 없거나, 이 도구가 둘이면 `config_tool`
+- `body`는 JSON 배열 `[{"ts":"…","user":"…","bot_id":"…","subtype":"…"}]`이고 없는 필드는 뺌. 답글이 없으면 `[]`. 글, 파일, 프로필은 주지 않음
+- 글을 읽기 전에 `conversations.info`로 방을 확인함. 1:1 대화, 여럿의 대화, 바깥 조직과 함께 쓰거나 공유 승인을 기다리는 방은 `room_refused`
+- Slack이 HTTP 200에 `ok: false`로 준 실패는 `upstream_refused`. `reason`은 아는 오류 코드이거나 `other`
+- HTTP 429는 `rate_limited`이고 `retry_after_seconds`는 Slack의 `Retry-After`. 읽지 못하면 60
+- 답글은 100개씩 다섯 쪽까지 읽음. 더 있거나 결과가 `body_bytes`를 넘으면 자르지 않고 `upstream_too_large`
+- 호출 하나가 요청을 여섯 번까지 보내고 `calls_per_minute`에 모두 셈. 6보다 작으면 `config_limits`
+- 토큰은 글을 올리는 봇과 다른 앱의 봇 토큰. 권한은 `channels:history`, `groups:history`, `channels:read`, `groups:read` 넷만. `im:*`, `mpim:*`, `chat:write`는 주지 않음. 앱을 넣은 방만 읽을 수 있음
 
 `accept`는 상류마다 하나라서 같은 `base_url`과 `token_file`을 쓰는 상류를 응답 형식마다 둔다(`github.toml`의 `github`, `github_raw`, `github_diff`). `contents` 도구의 상류는 `application/vnd.github.raw+json`이어야 한다. 비공개 저장소의 폴더를 조회하면 응답의 `download_url`에 다른 토큰이 들어 있어, 파일 원문이 아닌 응답은 본문을 버리고 `upstream_not_file`로 거부한다. 폴더 내용은 `git/trees`로 읽는다.
 
@@ -393,13 +419,14 @@ curl --noproxy '' -H 'Content-Type: application/json' \
 {"ok":true,"body":"<앞부분>","truncated":{"total_bytes":121535}}
 {"ok":false,"error":{"code":"upstream_status","status":404}}
 {"ok":false,"error":{"code":"rate_limited","retry_after_seconds":17}}
+{"ok":false,"error":{"code":"upstream_refused","reason":"missing_scope"}}
 ```
 
 - 상류 본문이 `body_bytes`를 넘으면 글자 경계에서 잘라 앞부분만 주고 `truncated.total_bytes`에 전체 바이트를 적음. 자르지 않은 응답에는 `truncated`가 없음. 잘린 JSON은 JSON으로 해석되지 않음
 - 상류 본문이 1048576바이트를 넘으면 자르지 않고 `upstream_too_large`. 전체 길이를 알 수 없고 유출 검사를 끝까지 하지 못함
 - `calls_per_minute`를 넘은 호출은 상류로 보내지 않고 429. `retry_after_seconds`(1~60) 뒤에 다시 부름. 상류 오류로 끝난 호출도 세고 도구·인자·토큰 검사에서 거부한 호출은 세지 않음
 - 호출자를 구분하지 않아 한 호출자가 분당 호출 수를 다 쓰면 다른 호출자도 막힘. 실행끼리 나누려면 실행마다 프록시를 다른 포트로 띄움. 이때 토큰 하나로 나가는 호출은 프록시 수만큼 늘어남([이유](docs/design/v0.3-proxy.md#호출자별-상한))
-- 상류가 준 403과 429는 `upstream_status`
+- 상류가 준 403과 429는 `upstream_status`. Slack 스레드 조회의 429만 `rate_limited`
 
 `GET /v1/tools`는 도구 목록을 준다. 상류를 부르지 않아 호출 수에 세지 않고 기록도 없다. 토큰 경로, 상류 주소, `path`는 들어 있지 않다. 본문이 있으면 `bad_request`.
 
@@ -410,12 +437,12 @@ curl --noproxy '' -H 'Content-Type: application/json' \
 | HTTP | 코드 |
 |---|---|
 | 400 | `bad_request` |
-| 403 | `origin_refused`, `unknown_tool`, `bad_args` |
+| 403 | `origin_refused`, `unknown_tool`, `bad_args`, `room_refused` |
 | 404, 405 | `not_found`, `method_not_allowed` |
 | 408, 415 | `request_timeout`, `unsupported_media_type` |
 | 413, 431 | `request_too_large` |
 | 429 | `rate_limited` |
-| 502 | `upstream_redirect`, `upstream_status`, `upstream_not_file`, `upstream_not_text`, `upstream_too_large`, `upstream_unreachable`, `response_withheld` |
+| 502 | `upstream_redirect`, `upstream_status`, `upstream_not_file`, `upstream_not_text`, `upstream_refused`, `upstream_invalid`, `upstream_too_large`, `upstream_unreachable`, `response_withheld` |
 | 503, 504 | `busy`, `token_unavailable`, `upstream_timeout` |
 
 기록. 호출마다 표준 오류에 한 줄을 쓴다.
@@ -977,7 +1004,7 @@ cargo deny --locked check
 - macOS에서는 샌드박스 안 명령이 같은 사용자 프로세스의 환경 변수 값을 읽는다. 런처 자신의 환경은 `launcher_env`로 거부하고 다른 프로세스는 막지 못한다. 이 사실은 `scripts/sandbox-launcher.sh`의 「한계」 시나리오로 고정했다(#13)
 - UDP 접속과 DNS 질의, ICMP는 macOS에서 막히는 것을 확인했다. Linux의 UDP·DNS·ICMP, 허용 도메인 안의 유출(도메인 프런팅)은 막는지 확인하지 않았다
 - `cargo test`는 가짜 srt를 쓴다. 통과해도 격리를 확인한 것이 아니다
-- 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API(저장된 질의와 검색)는 확인하지 못했다
+- 도구 프록시는 macOS에서 시험용 상류로 `cargo test`와 `scripts/proxy-sandbox.sh`(srt 0.0.84)를 확인했다. Linux는 CI에서 확인한다. 실제 읽기 토큰으로 하는 GitHub 조회, GitHub Enterprise Server의 경로와 `Content-Type`, 온톨로지 API(저장된 질의와 검색), 실제 Slack은 확인하지 못했다
 - `body_bytes`와 `calls_per_minute`의 알맞은 값은 정하지 못했다. 실제 에이전트의 호출 기록이 있어야 한다. 온톨로지 응답에서 결과 없음의 모양(`objects`가 빈 배열)은 `empty` 판정에 넣지 않았다
 - MCP 서버는 macOS의 srt 0.0.84 안에서 공식 TypeScript 클라이언트 2.6.0으로 목록과 호출을 확인했다(`scripts/proxy-sandbox.sh`). Linux는 CI에서 확인한다. Claude Code와 Codex가 샌드박스 안에서 이 서버로 도구를 부르는 전체 실행은 모델 자격 증명이 필요해 확인하지 못했다(#15). 실제 모델이 구분 표시를 지키는지도 확인하지 못했다
 - 프록시의 기록 줄을 읽어 `bot-record`로 보내는 쪽은 아직 없다(bot-runtime#27)

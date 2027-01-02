@@ -258,6 +258,63 @@ fn search(server: &Server, args: &Value) -> Answer {
     server.call(&json!({"tool": "search", "args": args}).to_string())
 }
 
+/// 스레드를 읽는 도구 하나를 둔 서버.
+fn start_with_thread(dir: &Dir, upstream: &Upstream, body_bytes: usize, calls: usize) -> Server {
+    dir.token(TOKEN, 0o600);
+    let config = format!(
+        r#"version = 1
+[limits]
+body_bytes = {body_bytes}
+calls_per_minute = {calls}
+[upstreams.slack]
+base_url = "http://127.0.0.1:{port}"
+token_file = "{token}"
+accept = "application/json"
+[[tools]]
+name = "thread_replies"
+description = "부른 뒤에 달린 답글"
+upstream = "slack"
+path = "/api/conversations.replies?channel=C0EXAMPLE&ts=1700000000.000100&oldest=1700000100.000200"
+args = {{}}
+"#,
+        port = upstream.port,
+        token = dir.path("token").display()
+    );
+    let path = dir.path("thread.toml");
+    std::fs::write(&path, config).unwrap();
+    Server::spawn(command(&path, "127.0.0.1:0"))
+}
+
+const THREAD_CALL: &str = r#"{"tool":"thread_replies","args":{}}"#;
+
+/// 방 확인에는 평범한 방을, 답글에는 `replies`의 응답을 주는 가짜 Slack.
+fn slack(replies: impl Fn(&str) -> Vec<u8> + Send + 'static) -> Upstream {
+    Upstream::new(move |request| {
+        if request.starts_with("GET /api/conversations.info?channel=C0EXAMPLE HTTP/1.1\r\n") {
+            return ok(
+                json!({"ok": true, "channel": {"id": "C0EXAMPLE", "name": "text-marker",
+                "is_im": false, "is_mpim": false, "is_ext_shared": false}})
+                .to_string()
+                .as_bytes(),
+            );
+        }
+        replies(request)
+    })
+}
+
+fn replies(count: usize, next: &str) -> Vec<u8> {
+    let messages: Vec<Value> = (0..count)
+        .map(|i| {
+            json!({"type": "message", "user": "U0EXAMPLE", "text": "text-marker",
+                "ts": format!("1700000200.{i:06}"), "thread_ts": "1700000000.000100",
+                "files": [{"url_private": "https://files.example.com/text-marker"}]})
+        })
+        .collect();
+    let page = json!({"ok": true, "messages": messages, "has_more": !next.is_empty(),
+        "response_metadata": {"next_cursor": next}});
+    ok(page.to_string().as_bytes())
+}
+
 fn read_file(path: &str) -> String {
     json!({"tool": "read_file", "args": {"repo": "org/repo", "path": path}}).to_string()
 }
@@ -677,6 +734,158 @@ fn search_text_is_not_logged() {
         assert!(!stderr.contains("marker"), "{stderr}");
         assert!(stderr.contains(" tool=search result="), "{stderr}");
     }
+}
+
+#[test]
+fn thread_replies_keep_only_listed_fields() {
+    let upstream = slack(|request| {
+        if request.contains("&cursor=next%3D") {
+            replies(1, "")
+        } else {
+            replies(1, "next=")
+        }
+    });
+    let dir = Dir::new("thread");
+    let server = start_with_thread(&dir, &upstream, 1024, 600);
+    let answer = server.call(THREAD_CALL);
+    assert_eq!(answer.http, 200, "{}", answer.raw);
+    let reply = json!({"ts": "1700000200.000000", "user": "U0EXAMPLE"});
+    let body: Value = serde_json::from_str(answer.body["body"].as_str().unwrap()).unwrap();
+    assert_eq!(body, json!([reply, reply]));
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        // 본문이 있는 GET은 2027-02-17부터 Slack이 거부한다
+        assert!(request.starts_with("GET /api/") && request.ends_with("\r\n\r\n"));
+        let head = request.to_ascii_lowercase();
+        assert!(!head.contains("content-length") && !head.contains("transfer-encoding"));
+        assert!(head.contains(&format!("\r\nauthorization: bearer {TOKEN}").to_ascii_lowercase()));
+        assert!(!request.lines().next().unwrap().contains(TOKEN));
+    }
+    let stderr = server.stop();
+    assert!(
+        !stderr.contains("marker") && !stderr.contains("EXAMPLE"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(" tool=thread_replies result=ok status=200 "),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn thread_call_cannot_choose_the_room() {
+    let upstream = slack(|_| replies(0, ""));
+    let dir = Dir::new("thread-args");
+    let server = start_with_thread(&dir, &upstream, 1024, 600);
+    for args in [
+        json!({"channel": "C0OTHER"}),
+        json!({"ts": "1700000000.000999"}),
+        json!({"cursor": "a"}),
+    ] {
+        server
+            .call(&json!({"tool": "thread_replies", "args": args}).to_string())
+            .assert_refused(403, "bad_args");
+    }
+    assert_eq!(upstream.requests().len(), 0);
+    assert_eq!(
+        server.call(THREAD_CALL).body,
+        json!({"ok": true, "body": "[]"})
+    );
+    assert!(
+        server
+            .stop()
+            .contains("\"bot.tool.result_status\":\"empty\"")
+    );
+}
+
+#[test]
+fn slack_failures_are_reported_without_their_text() {
+    let limited = |header| response("429 Too Many Requests", header, b"text-marker");
+    let echoed = json!({"ok": true, "messages": [], "token": TOKEN}).to_string();
+    for (reply, http, error) in [
+        (
+            ok(br#"{"ok":false,"error":"missing_scope","needed":"text-marker"}"#),
+            502,
+            json!({"code": "upstream_refused", "reason": "missing_scope"}),
+        ),
+        (
+            ok(br#"{"ok":false,"error":"text-marker"}"#),
+            502,
+            json!({"code": "upstream_refused", "reason": "other"}),
+        ),
+        (
+            ok(br#"{"ok":true,"messages":"text-marker"}"#),
+            502,
+            json!({"code": "upstream_invalid"}),
+        ),
+        (
+            limited("Retry-After: 7\r\n"),
+            429,
+            json!({"code": "rate_limited", "retry_after_seconds": 7}),
+        ),
+        (
+            limited(""),
+            429,
+            json!({"code": "rate_limited", "retry_after_seconds": 60}),
+        ),
+        (
+            response("500 Internal Server Error", "", b"text-marker"),
+            502,
+            json!({"code": "upstream_status", "status": 500}),
+        ),
+        (
+            ok(echoed.as_bytes()),
+            502,
+            json!({"code": "response_withheld"}),
+        ),
+        // 일부만 받은 답글을 모두인 것처럼 주지 않는다
+        (replies(40, ""), 502, json!({"code": "upstream_too_large"})),
+        (
+            replies(1, "again"),
+            502,
+            json!({"code": "upstream_too_large"}),
+        ),
+    ] {
+        let upstream = slack(move |_| reply.clone());
+        let dir = Dir::new("thread-fail");
+        let server = start_with_thread(&dir, &upstream, 1024, 600);
+        let answer = server.call(THREAD_CALL);
+        assert_eq!(
+            (answer.http, &answer.body["error"]),
+            (http, &error),
+            "{}",
+            answer.raw
+        );
+        let stderr = server.stop();
+        assert!(
+            !stderr.contains("marker") && !stderr.contains(TOKEN),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn closed_room_is_not_read() {
+    let upstream = Upstream::fixed(ok(br#"{"ok":true,"channel":{"id":"C0EXAMPLE","is_im":false,"is_mpim":true,"is_ext_shared":false}}"#));
+    let dir = Dir::new("thread-room");
+    let server = start_with_thread(&dir, &upstream, 1024, 600);
+    server.call(THREAD_CALL).assert_refused(403, "room_refused");
+    let requests = upstream.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].starts_with("GET /api/conversations.info?"));
+}
+
+#[test]
+fn every_slack_request_counts_toward_the_limit() {
+    let upstream = slack(|_| replies(1, ""));
+    let dir = Dir::new("thread-limit");
+    let server = start_with_thread(&dir, &upstream, 1024, 7);
+    for _ in 0..3 {
+        assert_eq!(server.call(THREAD_CALL).http, 200);
+    }
+    server.call(THREAD_CALL).assert_refused(429, "rate_limited");
+    assert_eq!(upstream.requests().len(), 7);
 }
 
 #[test]

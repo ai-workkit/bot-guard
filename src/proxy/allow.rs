@@ -3,6 +3,8 @@
 
 use std::collections::BTreeSet;
 
+use super::slack;
+
 pub(super) const RAW: &str = "application/vnd.github.raw+json";
 const MAX_TARGET_BYTES: usize = 4096;
 /// 온톨로지가 검색에 쓰고 저장된 질의에는 쓰지 못하게 막은 이름.
@@ -17,6 +19,8 @@ pub(super) struct Endpoint {
     pub(super) raw_only: bool,
     /// GET 대신 인자를 JSON 본문에 담은 POST로 보낸다. 상태를 바꾸지 않는 조회에만 쓴다.
     pub(super) post: bool,
+    /// Slack 스레드 하나. 쿼리의 값이 모두 설정에 글자로 있어야 하고 응답에서 정한 필드만 준다.
+    pub(super) thread: bool,
 }
 
 const fn plain(template: &'static str, query: &'static [&'static str]) -> Endpoint {
@@ -25,12 +29,13 @@ const fn plain(template: &'static str, query: &'static [&'static str]) -> Endpoi
         query: Some(query),
         raw_only: false,
         post: false,
+        thread: false,
     }
 }
 
 const PAGE: &[&str] = &["per_page", "page"];
 
-pub(super) const ENDPOINTS: [Endpoint; 10] = [
+pub(super) const ENDPOINTS: [Endpoint; 11] = [
     plain("/repos/{repo}/issues/{number}", &[]),
     plain("/repos/{repo}/issues/{number}/comments", PAGE),
     plain("/repos/{repo}/pulls/{number}", &[]),
@@ -42,6 +47,7 @@ pub(super) const ENDPOINTS: [Endpoint; 10] = [
         query: Some(&["ref"]),
         raw_only: true,
         post: false,
+        thread: false,
     },
     plain("/repos/{repo}/git/trees/{ref}", &["recursive"]),
     Endpoint {
@@ -49,6 +55,7 @@ pub(super) const ENDPOINTS: [Endpoint; 10] = [
         query: None,
         raw_only: false,
         post: false,
+        thread: false,
     },
     // 찾는 말을 주소에 두면 가는 길의 접근 로그에 남는다
     Endpoint {
@@ -56,6 +63,14 @@ pub(super) const ENDPOINTS: [Endpoint; 10] = [
         query: Some(&[]),
         raw_only: false,
         post: true,
+        thread: false,
+    },
+    Endpoint {
+        template: slack::REPLIES,
+        query: Some(&slack::KEYS),
+        raw_only: false,
+        post: false,
+        thread: true,
     },
 ];
 
@@ -147,7 +162,7 @@ fn is_query_key(key: &str) -> bool {
     is_lower_name(key, 32, b'_')
 }
 
-fn is_lower_name(name: &str, max: usize, joiner: u8) -> bool {
+pub(super) fn is_lower_name(name: &str, max: usize, joiner: u8) -> bool {
     name.len() <= max
         && name.starts_with(|c: char| c.is_ascii_lowercase())
         && name
@@ -185,6 +200,11 @@ mod tests {
             ),
             ("/v1/queries/{query}", None, false),
             ("/v1/queries/search", none, false),
+            (
+                "/api/conversations.replies",
+                Some(&["channel", "ts", "oldest"][..]),
+                false,
+            ),
         ];
         let table: Vec<_> = ENDPOINTS
             .iter()
@@ -197,6 +217,22 @@ mod tests {
             .map(|row| row.template)
             .collect();
         assert_eq!(posts, ["/v1/queries/search"]);
+        let threads: Vec<_> = ENDPOINTS
+            .iter()
+            .filter(|row| row.thread)
+            .map(|row| row.template)
+            .collect();
+        assert_eq!(threads, ["/api/conversations.replies"]);
+        for path in [
+            "/api/conversations.history",
+            "/api/conversations.info",
+            "/api/conversations.replies/",
+            "/api/conversations.repliesx",
+            "/api/chat.postMessage",
+            "/api/v3/api/conversations.replies",
+        ] {
+            assert!(find(path).is_none(), "{path}");
+        }
     }
 
     #[test]

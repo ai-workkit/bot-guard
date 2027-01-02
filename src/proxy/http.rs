@@ -55,9 +55,15 @@ pub(super) enum Failure {
     UpstreamStatus(u16),
     UpstreamNotFile,
     UpstreamNotText,
+    /// HTTP 200으로 온 상류의 거부. 아는 코드만 담는다
+    UpstreamRefused(&'static str),
+    /// 해석할 수 없거나 물은 것과 다른 응답
+    UpstreamInvalid,
     UpstreamTooLarge,
     UpstreamUnreachable,
     ResponseWithheld,
+    /// 읽지 않기로 한 종류의 방
+    RoomRefused,
     Busy,
     TokenUnavailable,
     UpstreamTimeout,
@@ -67,7 +73,10 @@ impl Failure {
     fn http(self) -> u16 {
         match self {
             Failure::BadRequest => 400,
-            Failure::OriginRefused | Failure::UnknownTool | Failure::BadArgs => 403,
+            Failure::OriginRefused
+            | Failure::UnknownTool
+            | Failure::BadArgs
+            | Failure::RoomRefused => 403,
             Failure::NotFound => 404,
             Failure::MethodNotAllowed => 405,
             Failure::RequestTimeout => 408,
@@ -79,6 +88,8 @@ impl Failure {
             | Failure::UpstreamStatus(_)
             | Failure::UpstreamNotFile
             | Failure::UpstreamNotText
+            | Failure::UpstreamRefused(_)
+            | Failure::UpstreamInvalid
             | Failure::UpstreamTooLarge
             | Failure::UpstreamUnreachable
             | Failure::ResponseWithheld => 502,
@@ -103,6 +114,9 @@ impl Failure {
             Failure::UpstreamStatus(_) => "upstream_status",
             Failure::UpstreamNotFile => "upstream_not_file",
             Failure::UpstreamNotText => "upstream_not_text",
+            Failure::UpstreamRefused(_) => "upstream_refused",
+            Failure::UpstreamInvalid => "upstream_invalid",
+            Failure::RoomRefused => "room_refused",
             Failure::UpstreamTooLarge => "upstream_too_large",
             Failure::UpstreamUnreachable => "upstream_unreachable",
             Failure::ResponseWithheld => "response_withheld",
@@ -118,6 +132,7 @@ impl Failure {
             Failure::UpstreamRedirect(status) | Failure::UpstreamStatus(status) => {
                 error["status"] = status.into();
             }
+            Failure::UpstreamRefused(reason) => error["reason"] = reason.into(),
             Failure::RateLimited(seconds) => error["retry_after_seconds"] = seconds.into(),
             _ => {}
         }
