@@ -8,6 +8,7 @@ pub mod config;
 mod http;
 mod limit;
 mod record;
+mod slack;
 
 use std::ffi::OsStr;
 use std::net::{Ipv4Addr, TcpListener};

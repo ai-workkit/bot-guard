@@ -12,6 +12,7 @@ use super::http::{Failure, Reply};
 use super::limit::RateLimit;
 use super::log;
 use super::record::{self, ResultStatus};
+use super::slack;
 use crate::token::Token;
 
 const MAX_UPSTREAM_BYTES: u64 = 1_048_576;
@@ -26,6 +27,8 @@ pub(super) struct Proxy {
     config: Config,
     agent: ureq::Agent,
     limit: Mutex<RateLimit>,
+    /// 도구 호출 하나가 상류를 기다리는 시간. 여러 번 물어도 합이 이 안이다.
+    total: Duration,
 }
 
 #[derive(Deserialize)]
@@ -78,7 +81,6 @@ impl Proxy {
             .proxy(None)
             .max_idle_connections(0)
             .timeout_connect(Some(timeouts.connect))
-            .timeout_global(Some(timeouts.total))
             .build()
             .new_agent();
         let limit = Mutex::new(RateLimit::new(config.limits.calls_per_minute));
@@ -86,6 +88,7 @@ impl Proxy {
             config,
             agent,
             limit,
+            total: timeouts.total,
         }
     }
 
@@ -164,19 +167,34 @@ impl Proxy {
         let upstream = self.config.upstream(tool);
         let token = Token::read(&upstream.token_file).map_err(|_| Failure::TokenUnavailable)?;
         let token = record.token.insert(token);
-        // 상류를 기다리는 동안 잠금을 쥐지 않게 이 문장에서 놓는다
-        self.limit
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take(Instant::now())
-            .map_err(Failure::RateLimited)?;
-        let body = self.send(tool, &path, posted, token, &mut record.status)?;
-        record.upstream_bytes = Some(body.len());
-        let text = String::from_utf8(body).map_err(|_| Failure::UpstreamNotText)?;
-        // 자른 뒤에만 찾으면 잘린 자리에 걸친 토큰의 앞부분이 나간다
-        if token.appears_in(text.as_bytes()) {
-            return Err(Failure::ResponseWithheld);
-        }
+        let deadline = Instant::now() + self.total;
+        let mut fetch = |path: &str, posted: Option<String>| {
+            // 상류를 기다리는 동안 잠금을 쥐지 않게 이 문장에서 놓는다
+            self.limit
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(Instant::now())
+                .map_err(Failure::RateLimited)?;
+            let body = self.send(tool, path, posted, token, deadline, &mut record.status)?;
+            *record.upstream_bytes.get_or_insert(0) += body.len();
+            let text = String::from_utf8(body).map_err(|_| Failure::UpstreamNotText)?;
+            // 자른 뒤에만 찾으면 잘린 자리에 걸친 토큰의 앞부분이 나간다
+            if token.appears_in(text.as_bytes()) {
+                return Err(Failure::ResponseWithheld);
+            }
+            Ok(text)
+        };
+        let text = match &tool.thread {
+            Some(thread) => {
+                let text = thread.read(|path| fetch(path, None))?;
+                // 앞부분만 주면 답글이 더 없는 것으로 읽힌다
+                if text.len() > self.config.limits.body_bytes {
+                    return Err(Failure::UpstreamTooLarge);
+                }
+                text
+            }
+            None => fetch(&path, posted)?,
+        };
         let keep = text.floor_char_boundary(self.config.limits.body_bytes);
         Ok(Fetched { text, keep })
     }
@@ -188,6 +206,7 @@ impl Proxy {
         path: &str,
         posted: Option<String>,
         token: &Token,
+        deadline: Instant,
         status: &mut Option<u16>,
     ) -> Result<Vec<u8>, Failure> {
         let upstream = self.config.upstream(tool);
@@ -197,11 +216,22 @@ impl Proxy {
             ureq::Error::BodyExceedsLimit(_) => Failure::UpstreamTooLarge,
             _ => Failure::UpstreamUnreachable,
         };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(Failure::UpstreamTimeout);
+        }
         let url = format!("{}{path}", upstream.base_url);
         let response = match posted {
-            None => with_headers(self.agent.get(url), upstream, token).call(),
+            None => with_headers(self.agent.get(url), upstream, token)
+                .config()
+                .timeout_global(Some(left))
+                .build()
+                .call(),
             Some(body) => with_headers(self.agent.post(url), upstream, token)
                 .header("Content-Type", "application/json")
+                .config()
+                .timeout_global(Some(left))
+                .build()
                 .send(body),
         };
         let mut response = response.map_err(failure)?;
@@ -209,6 +239,10 @@ impl Proxy {
         *status = Some(code);
         if (300..400).contains(&code) {
             return Err(Failure::UpstreamRedirect(code));
+        }
+        if code == 429 && tool.thread.is_some() {
+            let header = response.headers().get("retry-after");
+            return Err(slack::retry_after(header.and_then(|v| v.to_str().ok())));
         }
         if code != 200 {
             return Err(Failure::UpstreamStatus(code));
@@ -297,6 +331,58 @@ mod tests {
             );
             assert!(started.elapsed() < Duration::from_secs(3));
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// 여러 번 묻는 도구도 호출 하나의 시간 안에 끝난다.
+    #[test]
+    fn slow_pages_share_one_deadline() {
+        let dir = test_dir("deadline");
+        let token = dir.join("token");
+        std::fs::write(&token, "xoxb-FAKEFAKEFAKEFAKE").unwrap();
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (i, stream) in listener.incoming().enumerate() {
+                let mut stream = stream.unwrap();
+                let mut head = [0u8; 4096];
+                let _ = stream.read(&mut head);
+                std::thread::sleep(Duration::from_millis(if i == 0 { 700 } else { 5_000 }));
+                let body = if i == 0 {
+                    r#"{"ok":true,"channel":{"id":"C0EXAMPLE","is_im":false,"is_mpim":false,"is_ext_shared":false}}"#
+                } else {
+                    r#"{"ok":true,"messages":[],"response_metadata":{"next_cursor":"a"}}"#
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let config = format!(
+            "version = 1\n[limits]\nbody_bytes = 1024\ncalls_per_minute = 6\n\
+             [upstreams.a]\nbase_url = \"http://127.0.0.1:{port}\"\n\
+             token_file = \"{}\"\naccept = \"a/b\"\n\
+             [[tools]]\nname = \"t\"\ndescription = \"d\"\nupstream = \"a\"\n\
+             path = \"/api/conversations.replies?channel=C0EXAMPLE&ts=1700000000.000100&oldest=1700000000.000100\"\nargs = {{}}\n",
+            token.display()
+        );
+        let proxy = Proxy::new(
+            Config::parse(config.as_bytes()).unwrap(),
+            Timeouts {
+                connect: Duration::from_millis(500),
+                total: Duration::from_millis(1_000),
+            },
+        );
+        let started = Instant::now();
+        // 요청마다 시간을 새로 주면 1.7초에 끝난다
+        assert_eq!(
+            proxy.call(br#"{"tool":"t","args":{}}"#).body,
+            br#"{"error":{"code":"upstream_timeout"},"ok":false}"#
+        );
+        assert!(started.elapsed() < Duration::from_millis(1500));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use super::allow::{self, Endpoint, is_segment};
+use super::slack::{self, Thread};
 use crate::parse_error::{self, nth};
 use crate::sandbox::Refusal;
 
@@ -100,6 +101,8 @@ pub(super) struct Tool {
     path: Vec<Part>,
     query: Vec<(String, Part)>,
     args: BTreeMap<String, Arg>,
+    /// 허용 표의 `thread` 행이면 설정에 적힌 스레드.
+    pub(super) thread: Option<Thread>,
 }
 
 #[derive(Debug)]
@@ -363,6 +366,22 @@ impl Config {
                 return Err(bad("도구 이름이 겹칩니다"));
             }
         }
+        let threads = tools.values().filter(|t| t.thread.is_some()).count();
+        if threads > 1 {
+            return Err(Refusal::new(
+                "config_tool",
+                "스레드를 읽는 도구는 하나만 둡니다",
+            ));
+        }
+        if threads == 1 && limits.calls_per_minute < slack::MAX_REQUESTS {
+            return Err(Refusal::new(
+                "config_limits",
+                format!(
+                    "calls_per_minute: 스레드를 읽으려면 {} 이상이어야 합니다",
+                    slack::MAX_REQUESTS
+                ),
+            ));
+        }
         if let Some(i) = upstreams
             .keys()
             .position(|name| !tools.values().any(|t: &Tool| &t.upstream == name))
@@ -504,6 +523,11 @@ fn tool(raw: RawTool) -> Result<Tool, &'static str> {
     } else if used.len() != args.len() {
         return Err("path에 쓰지 않은 인자가 있습니다");
     }
+    let thread = if endpoint.thread {
+        Some(thread(&query).ok_or("스레드의 channel, ts, oldest를 글자로 적어야 합니다")?)
+    } else {
+        None
+    };
     Ok(Tool {
         description: raw.description,
         upstream: raw.upstream,
@@ -511,7 +535,18 @@ fn tool(raw: RawTool) -> Result<Tool, &'static str> {
         path,
         query,
         args,
+        thread,
     })
+}
+
+/// 쿼리에 글자로 적힌 스레드. 인자로 받는 값이 있으면 None.
+fn thread(query: &[(String, Part)]) -> Option<Thread> {
+    let value = |name: &str| match query.iter().find(|(key, _)| key == name)? {
+        (_, Part::Literal(text)) => Some(text.as_str()),
+        (_, Part::Arg(_)) => None,
+    };
+    let [channel, ts, oldest] = slack::KEYS.map(value);
+    Thread::new(channel?, ts?, oldest?)
 }
 
 /// `one_of`와 `some_of`의 `values`.
@@ -1106,6 +1141,67 @@ mod tests {
         assert_eq!(body(8193), None);
     }
 
+    /// 스레드를 읽는 도구 하나인 설정.
+    fn thread_config(query: &str, args: &str) -> String {
+        let path = format!("/api/conversations.replies?{query}");
+        tool_config("application/json", &path, args)
+            .replace("calls_per_minute = 1\n", "calls_per_minute = 6\n")
+    }
+
+    const PINNED: &str = "channel=C0EXAMPLE&ts=1700000000.000100&oldest=1700000100.000200";
+
+    #[test]
+    fn thread_is_fixed_by_the_config() {
+        let config = Config::parse(thread_config(PINNED, "").as_bytes()).unwrap();
+        let (_, tool) = config.tool("t").unwrap();
+        assert!(tool.thread.is_some());
+        assert_eq!(
+            tool.input_schema(),
+            json!({"type": "object", "properties": {}, "required": [], "additionalProperties": false})
+        );
+        assert!(tool.path(&Map::new()).is_some());
+        let args = json!({"channel": "C0OTHER"});
+        assert_eq!(tool.path(args.as_object().unwrap()), None);
+
+        // 호출자가 고를 수 있는 자리를 두지 못한다
+        for (key, literal) in [
+            ("channel", "C0EXAMPLE"),
+            ("ts", "1700000000.000100"),
+            ("oldest", "1700000100.000200"),
+        ] {
+            let query = PINNED.replacen(&format!("{key}={literal}"), &format!("{key}={{x}}"), 1);
+            for arg in [
+                "x = { kind = \"segment\" }".to_owned(),
+                format!("x = {{ kind = \"one_of\", values = [\"{literal}\"] }}"),
+            ] {
+                assert_eq!(code(&thread_config(&query, &arg)), "config_tool", "{query}");
+            }
+        }
+        for query in [
+            "channel=C0EXAMPLE&ts=1700000000.000100",
+            "channel=C0EXAMPLE&oldest=1700000100.000200",
+            "ts=1700000000.000100&oldest=1700000100.000200",
+            "channel=D0EXAMPLE&ts=1700000000.000100&oldest=1700000100.000200",
+            "channel=C0EXAMPLE&ts=1700000000&oldest=1700000100.000200",
+            "channel=C0EXAMPLE&ts=1700000100.000200&oldest=1700000000.000100",
+            "channel=C0EXAMPLE&ts=1700000000.000100&oldest=1700000100.000200&limit=1",
+            "channel=C0EXAMPLE&ts=1700000000.000100&oldest=1700000100.000200&cursor=a",
+        ] {
+            assert_eq!(code(&thread_config(query, "")), "config_tool", "{query}");
+        }
+    }
+
+    #[test]
+    fn one_thread_and_enough_calls() {
+        let config = thread_config(PINNED, "");
+        let second = config[config.find("[[tools]]").unwrap()..]
+            .replace("name = \"t\"", "name = \"u\"")
+            .replace("C0EXAMPLE", "C0OTHER");
+        assert_eq!(code(&format!("{config}\n{second}")), "config_tool");
+        let few = config.replace("calls_per_minute = 6\n", "calls_per_minute = 5\n");
+        assert_eq!(code(&few), "config_limits");
+    }
+
     #[test]
     fn contents_needs_raw_accept() {
         let args = format!("{REPO}path = {{ kind = \"file_path\" }}\n");
@@ -1151,6 +1247,7 @@ mod tests {
                 .collect(),
             query: Vec::new(),
             args: BTreeMap::from([("path".into(), Arg::OneOf(vec![value.into()]))]),
+            thread: None,
         };
         let build = |value: &str| {
             let args = json!({ "path": value });
